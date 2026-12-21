@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ESF AI - Universal Web AI Bridge
 // @namespace    https://github.com/phamxtien/esf
-// @version      1.9.30
+// @version      1.9.31
 // @description  Cầu nối truyền nhận câu lệnh 2 chiều giữa LibreOffice ESF AI / Mobile PWA và các trang Web AI - Hỗ trợ chụp nội dung tab trình duyệt (Alt+S), Multi-Agent Flow & HTML to Markdown Engine
 // @author       Pham Xuan Tien
 // @updateURL    https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js
@@ -33,7 +33,7 @@
     // Ngăn chặn chạy trong iframe
     if (window.top !== window.self) return;
 
-    const SCRIPT_VERSION = "1.9.30";
+    const SCRIPT_VERSION = "1.9.31";
     const USERSCRIPT_REMOTE_URL = "https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js";
     const BRIDGE_URL = "http://127.0.0.1:18888";
     const isMobileBrowser = /Android|iPhone|iPad|iPod|Mobile/i.test((typeof navigator !== "undefined" && navigator.userAgent) || "");
@@ -990,16 +990,13 @@
                         }
 
                         let afterSet = (inputEl.innerText || inputEl.textContent || "").trim();
-                        const submitStillDisabled = () => {
-                            const sb = document.querySelector("button[data-testid='chat-submit'], button[data-composer-action='send']");
-                            return Boolean(sb && (sb.disabled || sb.getAttribute("aria-disabled") === "true" || sb.hasAttribute("data-trigger-disabled")));
-                        };
 
-                        // Phương án 2: nếu văn bản chưa đủ hoặc nút Send vẫn bị data-trigger-disabled -> dùng view.pasteText(text) của ProseMirror
-                        if ((afterSet.length < text.trim().length * 0.7 || submitStillDisabled()) &&
+                        // Phương án 2: CHỈ fallback sang view.pasteText(text) khi insertContent/setContent thực sự chưa nạp đủ văn bản
+                        // (Lưu ý: KHÔNG kiểm tra data-trigger-disabled vì đó là cờ Tooltip của Base-UI luôn có mặt ngay cả khi nút Send đang bật!)
+                        if (afterSet.length < text.trim().length * 0.7 &&
                             tipTapEditor.view && typeof tipTapEditor.view.pasteText === "function") {
                             if (typeof tipTapEditor.commands?.clearContent === "function") {
-                                tipTapEditor.commands.clearContent(true);
+                                tipTapEditor.commands.clearContent(false);
                             }
                             tipTapEditor.view.focus();
                             tipTapEditor.view.pasteText(text);
@@ -4953,8 +4950,21 @@ if (typeof GM_registerMenuCommand === "function") {
                     document.querySelector("div[aria-label='Message Grok'], [data-testid='user-message'], button[data-testid='chat-submit'], button[data-composer-action='send']")
                 );
                 let sdBlocks = Array.from(document.querySelectorAll(
-                    "[class*='sd:space-y-'], [class*='sd:whitespace-normal'], [data-testid='assistant-message'], [data-testid='model-message']"
-                )).filter(el => !isExcluded(el) && ((el.innerText || el.textContent || "").trim().length > 0 || el.querySelector("img, pre, code, table")));
+                    "[class*='sd:space-y-'], [data-testid='assistant-message'], [data-testid='model-message']"
+                )).filter(el => {
+                    if (isExcluded(el)) return false;
+                    const t = (el.innerText || el.textContent || "").trim();
+                    if (/^(?:grok|fast|auto|expert|think)$/i.test(t)) return false;
+                    return t.length > 0 || el.querySelector("img, pre, code, table");
+                });
+                if (sdBlocks.length === 0) {
+                    sdBlocks = Array.from(document.querySelectorAll("[class*='sd:whitespace-normal']")).filter(el => {
+                        if (isExcluded(el)) return false;
+                        const t = (el.innerText || el.textContent || "").trim();
+                        if (/^(?:grok|fast|auto|expert|think)$/i.test(t)) return false;
+                        return t.length > 0 || el.querySelector("img, pre, code, table");
+                    });
+                }
                 if (sdBlocks.length > 0) {
                     sdBlocks = sdBlocks.filter(el => !sdBlocks.some(other => other !== el && other.contains(el)));
                     if (sdBlocks.length > 0) return sdBlocks;
@@ -6599,7 +6609,7 @@ if (typeof GM_registerMenuCommand === "function") {
             for (let i = 0; i < 50; i++) {
                 if (isTaskCancelled) throw new Error("Người dùng đã bấm hủy tác vụ trên trình duyệt.");
                 sendBtn = adapter.getSendButton();
-                if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true" && !sendBtn.hasAttribute("data-trigger-disabled") && !sendBtn.classList.contains("ds-button--disabled")) {
+                if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true" && !sendBtn.classList.contains("ds-button--disabled")) {
                     break;
                 }
                 if (i > 0 && i % 10 === 0) {
@@ -6614,7 +6624,7 @@ if (typeof GM_registerMenuCommand === "function") {
                 await new Promise(r => setTimeout(r, delay));
             }
 
-            const isBtnActive = sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true" && !sendBtn.hasAttribute("data-trigger-disabled") && !sendBtn.classList.contains("ds-button--disabled");
+            const isBtnActive = sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true" && !sendBtn.classList.contains("ds-button--disabled");
 
             if (isBtnActive) {
                 console.log("[ESF AI] Click nút Send:", sendBtn);
