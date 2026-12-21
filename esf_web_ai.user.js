@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ESF AI - Universal Web AI Bridge
 // @namespace    https://github.com/phamxtien/esf
-// @version      1.9.24
+// @version      1.9.25
 // @description  Cầu nối truyền nhận câu lệnh 2 chiều giữa LibreOffice ESF AI / Mobile PWA và các trang Web AI - Hỗ trợ chụp nội dung tab trình duyệt (Alt+S), Multi-Agent Flow & HTML to Markdown Engine
 // @author       Pham Xuan Tien
 // @updateURL    https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js
@@ -33,7 +33,7 @@
     // Ngăn chặn chạy trong iframe
     if (window.top !== window.self) return;
 
-    const SCRIPT_VERSION = "1.9.24";
+    const SCRIPT_VERSION = "1.9.25";
     const USERSCRIPT_REMOTE_URL = "https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js";
     const BRIDGE_URL = "http://127.0.0.1:18888";
     const isMobileBrowser = /Android|iPhone|iPad|iPod|Mobile/i.test((typeof navigator !== "undefined" && navigator.userAgent) || "");
@@ -3766,9 +3766,22 @@ if (typeof GM_registerMenuCommand === "function") {
                 if (el.closest("form, #prompt-textarea, [data-testid*='composer'], [data-testid='composer-background'], [role='dialog'], [role='tooltip'], footer")) return true;
                 // Bỏ qua thanh bên sidebar (lịch sử chat, danh sách cuộc trò chuyện)
                 if (el.closest("nav, aside, #app-shell-sidebar, [role='navigation']")) return true;
+
+                // Xác nhận trực tiếp: nếu chính el (hoặc tổ tiên gần nhất) mang nhãn Assistant rõ ràng của ChatGPT
+                // và không phải bong bóng user -> TUYỆT ĐỐI KHÔNG để class Tailwind ở tổ tiên (vd [--user-message-...]) lọc nhầm!
+                if (el.matches("[data-user-message-bubble], [data-message-author-role='user']")) return true;
+                if (el.closest("[data-user-message-bubble], [data-message-author-role='user']")) return true;
+                if (el.matches("[data-chatgpt-assistant-response], [data-response-body], [data-dil-response], [data-markdown-text-style='assistant-message'], [data-message-author-role='assistant'], [data-content-search-unit-key*=':assistant'], [data-chatgpt-search-unit-key*=':assistant']") ||
+                    el.closest("[data-chatgpt-assistant-response], [data-response-body], [data-dil-response], [data-markdown-text-style='assistant-message'], [data-message-author-role='assistant']")) {
+                    if (!el.querySelector("[data-user-message-bubble], [data-message-author-role='user']")) {
+                        return false;
+                    }
+                }
+
                 // Kiểm tra xem chính el hoặc tổ tiên có phải user message không
-                if (el.matches("[data-user-message-bubble], [data-chatgpt-search-unit-key*=':user'], [data-content-search-unit-key*=':user'], [data-message-author-role='user'], [data-testid*='user'], [class*='user-message']")) return true;
-                if (el.closest("[data-user-message-bubble], [data-chatgpt-search-unit-key*=':user'], [data-content-search-unit-key*=':user'], [data-message-author-role='user'], [data-testid*='user-turn'], [class*='user-message']")) return true;
+                // LƯU Ý: KHÔNG dùng [class*='user-message'] vì Tailwind v4 tạo class biến CSS [--user-message-...] ở container cha của toàn bộ hội thoại!
+                if (el.matches("[data-chatgpt-search-unit-key*=':user'], [data-content-search-unit-key*=':user'], [data-testid*='user'], .user-message")) return true;
+                if (el.closest("[data-chatgpt-search-unit-key*=':user'], [data-content-search-unit-key*=':user'], [data-testid='user-turn'], .user-message")) return true;
                 if (el.querySelector("[data-user-message-bubble], [data-message-author-role='user']")) return true;
 
                 // Kiểm tra nội dung văn bản của CHÍNH phần tử đó nếu nó chứa câu chỉ dẫn của prompt
@@ -6067,7 +6080,8 @@ if (typeof GM_registerMenuCommand === "function") {
                     if (!p) continue;
                     if (p.closest("form, #prompt-textarea, [contenteditable='true'], [data-testid*='composer'], [data-testid='composer-background']")) continue;
                     if (p.closest("nav, aside, #app-shell-sidebar, [role='navigation']")) continue;
-                    if (p.closest("[data-user-message-bubble], [data-chatgpt-search-unit-key*=':user'], [data-content-search-unit-key*=':user'], [data-message-author-role='user'], [data-testid*='user'], [class*='user-message'], .from-user-container, [class*='from-user']")) continue;
+                    const inExplicitAssistant = Boolean(p.closest("[data-chatgpt-assistant-response], [data-response-body], [data-dil-response], [data-message-author-role='assistant'], section[data-testid='model-response']"));
+                    if (!inExplicitAssistant && p.closest("[data-user-message-bubble], [data-chatgpt-search-unit-key*=':user'], [data-content-search-unit-key*=':user'], [data-message-author-role='user'], [data-testid='user-turn'], .user-message, .from-user-container, [class*='from-user']")) continue;
                     const pBlock = p.closest("p, div, li, pre, code") || p;
                     const pBlockTxt = (pBlock.innerText || pBlock.textContent || "");
                     if (!fullRe.test(pBlockTxt) && !n.nodeValue.includes(marker)) continue;
