@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ESF AI - Universal Web AI Bridge
 // @namespace    https://github.com/phamxtien/esf
-// @version      1.9.25
+// @version      1.9.26
 // @description  Cầu nối truyền nhận câu lệnh 2 chiều giữa LibreOffice ESF AI / Mobile PWA và các trang Web AI - Hỗ trợ chụp nội dung tab trình duyệt (Alt+S), Multi-Agent Flow & HTML to Markdown Engine
 // @author       Pham Xuan Tien
 // @updateURL    https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js
@@ -33,7 +33,7 @@
     // Ngăn chặn chạy trong iframe
     if (window.top !== window.self) return;
 
-    const SCRIPT_VERSION = "1.9.25";
+    const SCRIPT_VERSION = "1.9.26";
     const USERSCRIPT_REMOTE_URL = "https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js";
     const BRIDGE_URL = "http://127.0.0.1:18888";
     const isMobileBrowser = /Android|iPhone|iPad|iPod|Mobile/i.test((typeof navigator !== "undefined" && navigator.userAgent) || "");
@@ -5420,34 +5420,46 @@ if (typeof GM_registerMenuCommand === "function") {
                     document.querySelector("button:has(svg)");
             },
             isGenerating() {
-                const stopBtn = document.querySelector(
-                    "button[aria-label*='Stop'], button[aria-label*='Dừng'], button:has(svg rect), button:has(rect), button[data-testid*='stop']"
+                const stopBtns = document.querySelectorAll(
+                    "button[aria-label*='Stop' i], button[aria-label*='Dừng' i], button[data-testid*='stop'], button:has(svg rect), button:has(rect)"
                 );
-                if (stopBtn) return true;
-                if (document.querySelector("[data-is-streaming='true'], [class*='streaming']")) return true;
+                for (const btn of stopBtns) {
+                    if (isElementVisible(btn)) return true;
+                }
+                const streamEl = document.querySelector("[data-is-streaming='true'], [class*='streaming']");
+                if (streamEl && isElementVisible(streamEl)) return true;
                 if (this.isThinking && this.isThinking()) return true;
                 return false;
             },
             isThinking() {
-                const stopBtn = document.querySelector(
-                    "button[aria-label*='Stop'], button[aria-label*='Dừng'], button:has(svg rect), button:has(rect), button[data-testid*='stop']"
+                const stopBtns = document.querySelectorAll(
+                    "button[aria-label*='Stop' i], button[aria-label*='Dừng' i], button[data-testid*='stop'], button:has(svg rect), button:has(rect)"
                 );
-                if (!stopBtn) return false;
+                const hasVisibleStop = Array.from(stopBtns).some(btn => isElementVisible(btn));
+                if (!hasVisibleStop) return false;
 
-                // Nếu tin nhắn đã có nội dung văn bản ngoài khối reasoning/thought -> KHÔNG CÒN THINKING
-                const lastMsg = this._getLastAssistantMessage ? this._getLastAssistantMessage() : null;
+                // Kiểm tra trong tin nhắn cuối cùng: nếu đã có bất kỳ phần tử nội dung thật nào
+                // nằm NGOÀI khối reasoning/thought/harness -> KHÔNG CÒN THINKING (cho phép @stream tức thì)
+                const lastMsg = this._getLastAssistantMessage();
                 if (lastMsg) {
-                    const contentEl = lastMsg.querySelector("p, h1, h2, h3, h4, ul, ol, table, pre");
-                    const thinkEl = lastMsg.querySelector("[data-message-part-type='reasoning'], [data-message-part-type='thought'], [class*='thinking'], [class*='thought'], [class*='reasoning']");
-                    if (contentEl && (!thinkEl || !thinkEl.contains(contentEl))) {
-                        return false;
+                    const thinkEls = Array.from(lastMsg.querySelectorAll(
+                        "[data-message-part-type='reasoning'], [data-message-part-type='thought'], [class*='thinking'], [class*='thought'], [class*='reasoning'], [data-testid*='thought'], [data-testid*='thinking'], [data-testid='harness-steps-summary'], [class*='mistral-command-execution']"
+                    ));
+                    const contentEls = lastMsg.querySelectorAll("p, h1, h2, h3, h4, ul, ol, table, pre");
+                    for (const el of contentEls) {
+                        if ((el.innerText || el.textContent || "").trim().length === 0) continue;
+                        if (thinkEls.every(t => !t.contains(el))) {
+                            return false;
+                        }
                     }
+                    const activeInLast = lastMsg.querySelector(
+                        "[data-step-state='running'], [data-message-part-type='reasoning']:not([class*='completed']), [data-message-part-type='thought']:not([class*='completed']), [class*='thinking']:not([class*='completed']), [class*='thought']:not([class*='completed']), [class*='reasoning']:not([class*='completed'])"
+                    );
+                    return !!(activeInLast && isElementVisible(activeInLast));
                 }
 
-                const thinkEl = document.querySelector(
-                    "[data-message-part-type='reasoning'], [data-message-part-type='thought'], [class*='thinking']:not([class*='completed']), [class*='thought']:not([class*='completed']), [class*='reasoning']:not([class*='completed']), [data-step-state='running']"
-                );
-                return !!thinkEl;
+                const runningStep = document.querySelector("[data-step-state='running']");
+                return !!(runningStep && isElementVisible(runningStep));
             },
             _cleanResponseClone(clone, liveMsg = null) {
                 if (!clone) return clone;
@@ -5517,6 +5529,10 @@ if (typeof GM_registerMenuCommand === "function") {
                     prose = prose.filter(el => !prose.some(parent => parent !== el && parent.contains(el)));
                 }
                 return prose;
+            },
+            _getLastAssistantMessage() {
+                const messages = this._getAssistantMessages();
+                return messages.length > 0 ? messages[messages.length - 1] : null;
             },
             getAssistantMessageCount() {
                 return this._getAssistantMessages().length;
