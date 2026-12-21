@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ESF AI - Universal Web AI Bridge
 // @namespace    https://github.com/phamxtien/esf
-// @version      1.9.29
+// @version      1.9.30
 // @description  Cầu nối truyền nhận câu lệnh 2 chiều giữa LibreOffice ESF AI / Mobile PWA và các trang Web AI - Hỗ trợ chụp nội dung tab trình duyệt (Alt+S), Multi-Agent Flow & HTML to Markdown Engine
 // @author       Pham Xuan Tien
 // @updateURL    https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js
@@ -33,7 +33,7 @@
     // Ngăn chặn chạy trong iframe
     if (window.top !== window.self) return;
 
-    const SCRIPT_VERSION = "1.9.29";
+    const SCRIPT_VERSION = "1.9.30";
     const USERSCRIPT_REMOTE_URL = "https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js";
     const BRIDGE_URL = "http://127.0.0.1:18888";
     const isMobileBrowser = /Android|iPhone|iPad|iPod|Mobile/i.test((typeof navigator !== "undefined" && navigator.userAgent) || "");
@@ -968,23 +968,38 @@
                     const tipTapEditor = rawEl && rawEl.editor;
 
                     if (tipTapEditor) {
-                        // Phương án 1 (Chuẩn xác nhất): setContent bằng JSON ProseMirror đúng schema (doc -> paragraph -> text)
-                        if (tipTapEditor.commands && typeof tipTapEditor.commands.setContent === "function") {
-                            const docJson = {
-                                type: "doc",
-                                content: text.split(/\r?\n/).map(line =>
-                                    line.length > 0
-                                        ? { type: "paragraph", content: [{ type: "text", text: line }] }
-                                        : { type: "paragraph" }
-                                )
-                            };
-                            tipTapEditor.commands.setContent(docJson, true);
-                        }
-                        let afterSet = (inputEl.innerText || inputEl.textContent || "").trim();
-                        // Phương án 2: gọi view.pasteText(text) của ProseMirror EditorView
-                        if (afterSet.length < text.trim().length * 0.7 && tipTapEditor.view && typeof tipTapEditor.view.pasteText === "function") {
-                            if (typeof tipTapEditor.commands?.clearContent === "function") {
+                        const docNodes = text.split(/\r?\n/).map(line =>
+                            line.length > 0
+                                ? { type: "paragraph", content: [{ type: "text", text: line }] }
+                                : { type: "paragraph" }
+                        );
+                        const docJson = { type: "doc", content: docNodes };
+
+                        // Phương án 1: clearContent + insertContent (luôn kích hoạt transaction & onUpdate trên cả TipTap v2 và v3!)
+                        if (tipTapEditor.commands && typeof tipTapEditor.commands.insertContent === "function") {
+                            if (typeof tipTapEditor.commands.clearContent === "function") {
                                 tipTapEditor.commands.clearContent(false);
+                            }
+                            if (typeof tipTapEditor.commands.focus === "function") {
+                                tipTapEditor.commands.focus();
+                            }
+                            tipTapEditor.commands.insertContent(docNodes);
+                        } else if (tipTapEditor.commands && typeof tipTapEditor.commands.setContent === "function") {
+                            // TipTap v3 nhận object { emitUpdate: true }
+                            tipTapEditor.commands.setContent(docJson, { emitUpdate: true });
+                        }
+
+                        let afterSet = (inputEl.innerText || inputEl.textContent || "").trim();
+                        const submitStillDisabled = () => {
+                            const sb = document.querySelector("button[data-testid='chat-submit'], button[data-composer-action='send']");
+                            return Boolean(sb && (sb.disabled || sb.getAttribute("aria-disabled") === "true" || sb.hasAttribute("data-trigger-disabled")));
+                        };
+
+                        // Phương án 2: nếu văn bản chưa đủ hoặc nút Send vẫn bị data-trigger-disabled -> dùng view.pasteText(text) của ProseMirror
+                        if ((afterSet.length < text.trim().length * 0.7 || submitStillDisabled()) &&
+                            tipTapEditor.view && typeof tipTapEditor.view.pasteText === "function") {
+                            if (typeof tipTapEditor.commands?.clearContent === "function") {
+                                tipTapEditor.commands.clearContent(true);
                             }
                             tipTapEditor.view.focus();
                             tipTapEditor.view.pasteText(text);
@@ -4844,8 +4859,10 @@ if (typeof GM_registerMenuCommand === "function") {
                     document.querySelector("div[contenteditable='true']");
             },
             getSendButton() {
-                // Grok dùng aria-label="Submit" hoặc button[type='submit'] trong query-bar
-                return document.querySelector("button[aria-label='Submit']") ||
+                // Grok UI mới dùng data-testid="chat-submit" / data-composer-action="send"
+                return document.querySelector("button[data-testid='chat-submit']") ||
+                    document.querySelector("button[data-composer-action='send']") ||
+                    document.querySelector("button[aria-label='Submit']") ||
                     document.querySelector("button[aria-label='Send']") ||
                     document.querySelector("button[aria-label='Gửi']") ||
                     document.querySelector("button[aria-label*='Submit']") ||
@@ -4857,13 +4874,28 @@ if (typeof GM_registerMenuCommand === "function") {
                     document.querySelector("button[type='submit']");
             },
             isGenerating() {
-                // Chỉ kiểm tra các nút Stop/Cancel rõ ràng — KHÔNG dùng button:has(svg rect) vì nút Voice Waveform (||||) trên Grok cũng dùng thẻ <rect>!
+                // 1. Nút Stop/Cancel rõ ràng theo attribute/aria-label
                 const stopBtns = document.querySelectorAll(
-                    "button[aria-label='Stop'], button[aria-label='Cancel'], button[aria-label*='Stop' i], button[aria-label*='Cancel' i], button[aria-label*='Dừng' i], button[data-testid*='stop' i], button[data-testid*='cancel' i]"
+                    "button[data-composer-action='stop'], button[data-composer-action='cancel'], button[aria-label='Stop'], button[aria-label='Cancel'], button[aria-label*='Stop' i], button[aria-label*='Cancel' i], button[aria-label*='Dừng' i], button[data-testid*='stop' i], button[data-testid*='cancel' i]"
                 );
                 for (const btn of stopBtns) {
                     if (isElementVisible(btn)) return true;
                 }
+
+                // 2. Nút Stop vuông đen trong composer: có ĐÚNG 1 thẻ <rect> (khác hẳn nút Voice Waveform có >= 3 thẻ <rect>)
+                const inputEl = this.getInputElement();
+                const composerScope = (inputEl && inputEl.closest("form, div.query-bar, [class*='query-bar']")) || document.querySelector("form, div.query-bar, [class*='query-bar']");
+                if (composerScope) {
+                    const btns = composerScope.querySelectorAll("button");
+                    for (const btn of btns) {
+                        if (!isElementVisible(btn)) continue;
+                        if (btn.getAttribute("data-composer-action") === "send" || btn.getAttribute("data-testid") === "chat-submit") continue;
+                        const rects = btn.querySelectorAll("svg rect");
+                        if (rects.length === 1) return true;
+                    }
+                }
+
+                if (this.isThinking && this.isThinking()) return true;
 
                 const queryBarLoading = document.querySelector("div.query-bar [class*='spin'], div.query-bar [class*='pulse'], [class*='query-bar'] [class*='spin'], [class*='query-bar'] [class*='pulse']");
                 if (queryBarLoading && isElementVisible(queryBarLoading)) return true;
@@ -4886,8 +4918,22 @@ if (typeof GM_registerMenuCommand === "function") {
                 const thinkEl = document.querySelector(
                     "[class*='thought'], [class*='thinking'], [class*='reasoning'], [data-testid*='thought'], [data-testid*='thinking']"
                 );
-                if (thinkEl && thinkEl.querySelector(".animate-spin, .animate-pulse, svg.animate-spin")) {
+                if (thinkEl && isElementVisible(thinkEl) && thinkEl.querySelector(".animate-spin, .animate-pulse, svg.animate-spin")) {
                     return true;
+                }
+                // Grok UI mới hiển thị "Working for Xs" / "Searching the web" TRƯỚC khi khối phản hồi sd:space-y- xuất hiện phía sau nó
+                const msgs = this._getAssistantMessages();
+                const lastSd = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+                const statusSpans = document.querySelectorAll("span, div, p");
+                for (const el of statusSpans) {
+                    if (el.children.length > 0) continue;
+                    const t = (el.textContent || "").trim();
+                    if (/^(?:Working\s+for\s+\d+s|Searching\s+the\s+web|Thinking\s*\.{0,3}|Đang\s+suy\s+nghĩ)/i.test(t) && isElementVisible(el)) {
+                        if (el.closest("nav, aside, [data-testid='user-message'], [class*='sd:space-y-']")) continue;
+                        // Nếu đã có khối câu trả lời sd:space-y- nằm SAU nhãn trạng thái này -> Grok đã bắt đầu viết bài thật
+                        if (lastSd && (el.compareDocumentPosition(lastSd) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+                        return true;
+                    }
                 }
                 return false;
             },
@@ -4903,12 +4949,19 @@ if (typeof GM_registerMenuCommand === "function") {
                 };
 
                 // 0. Grok UI mới (Streamdown): khối phản hồi AI dùng class sd:space-y-* / sd:whitespace-normal
+                const isModernGrokUi = Boolean(
+                    document.querySelector("div[aria-label='Message Grok'], [data-testid='user-message'], button[data-testid='chat-submit'], button[data-composer-action='send']")
+                );
                 let sdBlocks = Array.from(document.querySelectorAll(
                     "[class*='sd:space-y-'], [class*='sd:whitespace-normal'], [data-testid='assistant-message'], [data-testid='model-message']"
                 )).filter(el => !isExcluded(el) && ((el.innerText || el.textContent || "").trim().length > 0 || el.querySelector("img, pre, code, table")));
                 if (sdBlocks.length > 0) {
                     sdBlocks = sdBlocks.filter(el => !sdBlocks.some(other => other !== el && other.contains(el)));
                     if (sdBlocks.length > 0) return sdBlocks;
+                }
+                // Trên Grok UI mới, TUYỆT ĐỐI không rơi xuống fallback div.items-start cũ (dễ bắt nhầm logo "## Grok" và khối "Working for Xs")
+                if (isModernGrokUi) {
+                    return [];
                 }
 
                 // 1. Tìm các message bubble của Grok (giao diện cũ)
@@ -6546,7 +6599,7 @@ if (typeof GM_registerMenuCommand === "function") {
             for (let i = 0; i < 50; i++) {
                 if (isTaskCancelled) throw new Error("Người dùng đã bấm hủy tác vụ trên trình duyệt.");
                 sendBtn = adapter.getSendButton();
-                if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true" && !sendBtn.classList.contains("ds-button--disabled")) {
+                if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true" && !sendBtn.hasAttribute("data-trigger-disabled") && !sendBtn.classList.contains("ds-button--disabled")) {
                     break;
                 }
                 if (i > 0 && i % 10 === 0) {
@@ -6561,18 +6614,20 @@ if (typeof GM_registerMenuCommand === "function") {
                 await new Promise(r => setTimeout(r, delay));
             }
 
-            const isBtnActive = sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true" && !sendBtn.classList.contains("ds-button--disabled");
+            const isBtnActive = sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true" && !sendBtn.hasAttribute("data-trigger-disabled") && !sendBtn.classList.contains("ds-button--disabled");
 
             if (isBtnActive) {
                 console.log("[ESF AI] Click nút Send:", sendBtn);
                 clickButtonSafely(sendBtn);
-                // Với các form React/ProseMirror (như ChatGPT), kích hoạt thêm submit trên form nếu có
-                const form = sendBtn.closest("form") || (inputEl ? inputEl.closest("form") : null);
-                if (form && typeof form.requestSubmit === "function") {
-                    try {
-                        form.requestSubmit(sendBtn);
-                    } catch (e) {
-                        try { form.requestSubmit(); } catch (e2) { }
+                // Với các form React/ProseMirror (trừ Grok vốn đã xử lý submit qua click button), kích hoạt thêm submit trên form nếu có
+                if (currentPlatform !== "grok") {
+                    const form = sendBtn.closest("form") || (inputEl ? inputEl.closest("form") : null);
+                    if (form && typeof form.requestSubmit === "function") {
+                        try {
+                            form.requestSubmit(sendBtn);
+                        } catch (e) {
+                            try { form.requestSubmit(); } catch (e2) { }
+                        }
                     }
                 }
                 // Nếu là Meta AI (Lexical), kích hoạt thêm phím Enter trên editor để đảm bảo gửi lệnh thành công
