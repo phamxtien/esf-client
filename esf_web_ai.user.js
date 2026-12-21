@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ESF AI - Universal Web AI Bridge
 // @namespace    https://github.com/phamxtien/esf
-// @version      1.9.26
+// @version      1.9.27
 // @description  Cầu nối truyền nhận câu lệnh 2 chiều giữa LibreOffice ESF AI / Mobile PWA và các trang Web AI - Hỗ trợ chụp nội dung tab trình duyệt (Alt+S), Multi-Agent Flow & HTML to Markdown Engine
 // @author       Pham Xuan Tien
 // @updateURL    https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js
@@ -33,7 +33,7 @@
     // Ngăn chặn chạy trong iframe
     if (window.top !== window.self) return;
 
-    const SCRIPT_VERSION = "1.9.26";
+    const SCRIPT_VERSION = "1.9.27";
     const USERSCRIPT_REMOTE_URL = "https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js";
     const BRIDGE_URL = "http://127.0.0.1:18888";
     const isMobileBrowser = /Android|iPhone|iPad|iPod|Mobile/i.test((typeof navigator !== "undefined" && navigator.userAgent) || "");
@@ -3006,7 +3006,7 @@
 
             // Bỏ qua các dòng suy luận CoT / trạng thái suy nghĩ của AI
             if (/^(?:Show|Hide)\s*thinking\b/i.test(trimmed)) continue;
-            if (/^(?:Thought for\s+\d+|Thinking Process|Thinking|Composing|Drafting|Searching)\b/i.test(trimmed)) continue;
+            if (/^(?:Thought for\s+\d+|Thought Process|Thinking Process|Thinking|Composing|Drafting|Searching)\b/i.test(trimmed)) continue;
             if (/^I(?:\x27m|\sm)\s+(?:drafting|setting\s+up|formulating|working)\b/i.test(trimmed)) continue;
             if (/^I\s+am\s+(?:drafting|setting\s+up|formulating|working)\b/i.test(trimmed)) continue;
             if (/^I\s+will\s+(?:create|draft|provide)\b/i.test(trimmed)) continue;
@@ -5591,21 +5591,66 @@ if (typeof GM_registerMenuCommand === "function") {
             },
             getStopButton() {
                 // 1. Nút stop chuyên biệt theo id/class/aria-label
-                const directStop = document.querySelector(
+                const directStops = document.querySelectorAll(
                     "button#stop-button, button.stop-button, button.stop-btn, [class*='stop-btn'], [class*='stopButton'], button[aria-label*='Stop' i], button[aria-label*='Dừng' i], button[aria-label*='停止'], [data-testid*='stop']"
                 );
-                if (directStop) return directStop;
+                for (const btn of directStops) {
+                    if (isElementVisible(btn)) return btn;
+                }
 
                 // 2. Nút stop trong vùng nhập liệu (form / .messageInputContainer)
                 // Chú ý: Tránh match các icon trong sidebar có rect trong defs (clipPath)
                 const inputArea = document.querySelector(".messageInputContainer, form, .chat-input-container");
                 if (inputArea) {
-                    const rectBtn = inputArea.querySelector(
+                    const rectBtns = inputArea.querySelectorAll(
                         "button:has(svg rect:not(defs rect)), button:has(rect:not(defs rect)), button:has(svg path.stop-icon)"
                     );
-                    if (rectBtn) return rectBtn;
+                    for (const btn of rectBtns) {
+                        if (isElementVisible(btn)) return btn;
+                    }
                 }
                 return null;
+            },
+            _isThoughtNotProse(el) {
+                if (!el) return false;
+                if (el.matches(".thinking-chain-container, [data-message-part-type='reasoning'], [data-message-part-type='thought'], .ds-think, [class*='thinking'], [class*='thought'], [class*='reasoning'], [data-testid*='thought'], [data-testid*='thinking']")) {
+                    return true;
+                }
+                if (el.classList && el.classList.contains("not-prose")) {
+                    const txt = (el.innerText || el.textContent || "").trim();
+                    if (/^(?:Thought\s*Process|Thought\s*for|Thinking\s*Process|Thinking|Quá\s*trình\s*suy\s*nghĩ|Đang\s*suy\s*nghĩ|Đã\s*suy\s*nghĩ|思考过程|深度思考)/i.test(txt)) {
+                        return true;
+                    }
+                    // Nếu cùng cha đã có .chat-markdown thì khối .not-prose phía trên chính là khối Thought Process / tool của Z.ai
+                    if (el.parentElement && el.parentElement.querySelector(".chat-markdown")) {
+                        return true;
+                    }
+                }
+                return false;
+            },
+            _getOfficialContentRoot(lastMsg) {
+                if (!lastMsg) return null;
+                // Z.ai giao diện mới tách bạch: div.not-prose (Thought Process) và div.chat-markdown (Kết quả chính thức)
+                const chatMdNodes = Array.from(lastMsg.querySelectorAll(".chat-markdown"))
+                    .filter(el => !el.closest(".not-prose, .thinking-chain-container, [data-message-part-type='reasoning'], [data-message-part-type='thought']"));
+                if (chatMdNodes.length > 0) {
+                    const nonEmpty = chatMdNodes.filter(el => (el.innerText || el.textContent || "").trim().length > 0);
+                    if (nonEmpty.length > 0) {
+                        return nonEmpty.length === 1 ? nonEmpty[0] : lastMsg;
+                    }
+                    // Có .chat-markdown nhưng đang rỗng -> chưa có bài chính thức
+                    return null;
+                }
+                // Nếu chưa có .chat-markdown nhưng có .not-prose chứa Thought Process -> đang ở pha suy luận, CHƯA có kết quả chính thức
+                const notProseList = Array.from(lastMsg.querySelectorAll(".not-prose"));
+                if (notProseList.some(el => this._isThoughtNotProse(el))) {
+                    const cloneCheck = lastMsg.cloneNode(true);
+                    cloneCheck.querySelectorAll(".not-prose, .thinking-chain-container, [data-message-part-type='reasoning'], [data-message-part-type='thought'], .ds-think, [class*='thinking'], [class*='thought'], [class*='reasoning']").forEach(e => e.remove());
+                    if ((cloneCheck.innerText || cloneCheck.textContent || "").trim().length === 0) {
+                        return null;
+                    }
+                }
+                return lastMsg;
             },
             _getAssistantMessages() {
                 let msgs = Array.from(document.querySelectorAll(
@@ -5636,7 +5681,7 @@ if (typeof GM_registerMenuCommand === "function") {
                 const container = lastMsg.closest(".group, [class*='group'], [id^='message-']") || lastMsg.parentElement;
                 if (!container) return false;
                 const copyBtn = container.querySelector(".copy-response-button, .regenerate-response-button, [class*='copy-response']");
-                return !!copyBtn;
+                return !!(copyBtn && isElementVisible(copyBtn));
             },
             isThinking() {
                 // 1. Nếu tin nhắn phản hồi cuối cùng đã có nút Copy hoặc Regenerate -> 100% ĐÃ HOÀN TẤT
@@ -5644,23 +5689,36 @@ if (typeof GM_registerMenuCommand === "function") {
                     return false;
                 }
 
-                // 2. Kiểm tra xem tin nhắn cuối cùng đã có nội dung văn bản thực tế ngoài khối suy nghĩ chưa
+                // 2. Kiểm tra xem tin nhắn cuối cùng đã có nội dung chính thức (.chat-markdown hoặc text ngoài khối .not-prose/thinking) chưa
                 const lastMsg = this._getLastAssistantMessage();
                 if (lastMsg) {
-                    const clone = lastMsg.cloneNode(true);
-                    clone.querySelectorAll(
-                        ".thinking-chain-container, [data-message-part-type='reasoning'], [data-message-part-type='thought'], .ds-think, [class*='thinking'], [class*='thought'], [class*='reasoning']"
-                    ).forEach(e => e.remove());
-                    const realText = (clone.innerText || clone.textContent || "").trim();
-                    if (realText.length > 0) {
-                        // Đã bắt đầu xuất hiện nội dung câu trả lời thật -> Kết thúc pha suy nghĩ
-                        return false;
+                    const officialRoot = this._getOfficialContentRoot(lastMsg);
+                    if (officialRoot) {
+                        const clone = officialRoot.cloneNode(true);
+                        clone.querySelectorAll(
+                            ".not-prose, .thinking-chain-container, [data-message-part-type='reasoning'], [data-message-part-type='thought'], .ds-think, [class*='thinking'], [class*='thought'], [class*='reasoning']"
+                        ).forEach(e => e.remove());
+                        const realText = (clone.innerText || clone.textContent || "").trim();
+                        if (realText.length > 0) {
+                            // Đã bắt đầu xuất hiện nội dung câu trả lời thật -> Kết thúc pha suy nghĩ, cho phép @stream ngay!
+                            return false;
+                        }
+                    }
+
+                    // Nếu lastMsg hiện chỉ có .not-prose (Thought Process) hoặc khối thinking -> đang trong pha suy nghĩ
+                    const hasNotProseThought = Array.from(lastMsg.querySelectorAll(".not-prose")).some(el => this._isThoughtNotProse(el));
+                    if (hasNotProseThought && this.getStopButton()) {
+                        return true;
+                    }
+                    const thinkInLast = lastMsg.querySelector(".thinking-chain-container, [data-message-part-type='reasoning'], [data-message-part-type='thought'], .ds-think, [class*='thinking'], [class*='thought'], [class*='reasoning']");
+                    if (thinkInLast && this.getStopButton()) {
+                        return true;
                     }
                 }
 
-                // 3. Chỉ coi là thinking nếu thực sự có khối suy nghĩ trên trang
+                // 3. Fallback cho giao diện ChatGLM cũ
                 const thinkBlock = document.querySelector(".thinking-chain-container, [data-message-part-type='reasoning'], [data-message-part-type='thought']");
-                if (thinkBlock) {
+                if (thinkBlock && isElementVisible(thinkBlock)) {
                     const thinkSpinner = thinkBlock.querySelector(".animate-spin, [class*='loading'], [class*='spin']");
                     const stopBtn = this.getStopButton();
                     if (thinkSpinner || stopBtn) return true;
@@ -5676,7 +5734,8 @@ if (typeof GM_registerMenuCommand === "function") {
 
                 const stopBtn = this.getStopButton();
                 if (stopBtn) return true;
-                if (document.querySelector("[data-is-streaming='true'], [class*='streaming'], [class*='generating']")) return true;
+                const streamEl = document.querySelector("[data-is-streaming='true'], [class*='streaming'], [class*='generating']");
+                if (streamEl && isElementVisible(streamEl)) return true;
                 if (this.isThinking()) return true;
 
                 return false;
@@ -5689,10 +5748,15 @@ if (typeof GM_registerMenuCommand === "function") {
                     preserveDiagramElements(clone, liveMsg);
                 }
 
-                // 1. Loại bỏ các khối thinking / reasoning
+                // 1. Loại bỏ các khối thinking / reasoning (bao gồm div.not-prose "Thought Process" của chat.z.ai)
                 clone.querySelectorAll(
                     ".thinking-chain-container, [data-message-part-type='reasoning'], [data-message-part-type='thought'], .ds-think, [class*='thinking'], [class*='thought'], [class*='reasoning'], [data-testid*='thought'], [data-testid*='thinking']"
                 ).forEach(el => el.remove());
+                clone.querySelectorAll(".not-prose").forEach(el => {
+                    if (this._isThoughtNotProse(el)) {
+                        el.remove();
+                    }
+                });
 
                 // 2. Loại bỏ widget copy/action, feedback, timestamp
                 clone.querySelectorAll(".buttons, [class*='action-bar'], [class*='toolbar'], [class*='feedback'], [class*='action-btn'], .copy-response-button, .regenerate-response-button").forEach(el => el.remove());
@@ -5712,7 +5776,9 @@ if (typeof GM_registerMenuCommand === "function") {
             getLastResponseMarkdown() {
                 const lastMsg = this._getLastAssistantMessage();
                 if (lastMsg) {
-                    const clone = this._cleanResponseClone((typeof prepareMessageClone === "function") ? prepareMessageClone(lastMsg) : lastMsg.cloneNode(true), lastMsg);
+                    const targetRoot = this._getOfficialContentRoot(lastMsg);
+                    if (!targetRoot) return "";
+                    const clone = this._cleanResponseClone((typeof prepareMessageClone === "function") ? prepareMessageClone(targetRoot) : targetRoot.cloneNode(true), targetRoot);
                     const md = cleanMarkdown(htmlToMarkdown(clone));
                     if (md && md.trim()) return md.trim();
                     return (clone.innerText || clone.textContent || "").trim();
@@ -5722,7 +5788,9 @@ if (typeof GM_registerMenuCommand === "function") {
             getLastResponseHtml() {
                 const lastMsg = this._getLastAssistantMessage();
                 if (lastMsg) {
-                    const clone = this._cleanResponseClone((typeof prepareMessageClone === "function") ? prepareMessageClone(lastMsg) : lastMsg.cloneNode(true), lastMsg);
+                    const targetRoot = this._getOfficialContentRoot(lastMsg);
+                    if (!targetRoot) return "";
+                    const clone = this._cleanResponseClone((typeof prepareMessageClone === "function") ? prepareMessageClone(targetRoot) : targetRoot.cloneNode(true), targetRoot);
                     return clone.innerHTML || "";
                 }
                 return "";
