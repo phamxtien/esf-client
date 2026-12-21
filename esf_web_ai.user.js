@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ESF AI - Universal Web AI Bridge
 // @namespace    https://github.com/phamxtien/esf
-// @version      1.9.28
+// @version      1.9.29
 // @description  Cầu nối truyền nhận câu lệnh 2 chiều giữa LibreOffice ESF AI / Mobile PWA và các trang Web AI - Hỗ trợ chụp nội dung tab trình duyệt (Alt+S), Multi-Agent Flow & HTML to Markdown Engine
 // @author       Pham Xuan Tien
 // @updateURL    https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js
@@ -33,7 +33,7 @@
     // Ngăn chặn chạy trong iframe
     if (window.top !== window.self) return;
 
-    const SCRIPT_VERSION = "1.9.28";
+    const SCRIPT_VERSION = "1.9.29";
     const USERSCRIPT_REMOTE_URL = "https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js";
     const BRIDGE_URL = "http://127.0.0.1:18888";
     const isMobileBrowser = /Android|iPhone|iPad|iPod|Mobile/i.test((typeof navigator !== "undefined" && navigator.userAgent) || "");
@@ -955,18 +955,47 @@
 
             const isGrokOrTiptap = currentPlatform === "grok" || inputEl.classList.contains("tiptap");
 
-            // 3a. Với Grok / TipTap ProseMirror: ưu tiên API nội bộ pasteText hoặc Paste Event thuần text/plain
+            // 3a. Với Grok / TipTap ProseMirror: gọi trực tiếp API TipTap thật qua unsafeWindow (editor.commands.setContent / editor.view.pasteText)
             // (TUYỆT ĐỐI tránh execCommand("insertText") có ký tự '\n' vì TipTap coi '\n' là phím Enter và gửi cụt ngay dòng 1!)
             let pastedCleanly = false;
             if (isGrokOrTiptap) {
                 try {
-                    const rawEl = inputEl.wrappedJSObject || inputEl;
-                    const pmView = rawEl.pmViewDesc && rawEl.pmViewDesc.view;
-                    if (pmView && typeof pmView.pasteText === "function") {
-                        pmView.focus();
-                        pmView.pasteText(text);
+                    const pageDoc = (typeof unsafeWindow !== "undefined" && unsafeWindow && unsafeWindow.document) ? unsafeWindow.document : document;
+                    const pageInput = (pageDoc !== document)
+                        ? (pageDoc.querySelector("div.tiptap.ProseMirror") || pageDoc.querySelector("div[aria-label='Message Grok']") || pageDoc.querySelector("div[contenteditable='true']"))
+                        : inputEl;
+                    const rawEl = (pageInput && pageInput.editor) ? pageInput : (inputEl.wrappedJSObject || inputEl);
+                    const tipTapEditor = rawEl && rawEl.editor;
+
+                    if (tipTapEditor) {
+                        // Phương án 1 (Chuẩn xác nhất): setContent bằng JSON ProseMirror đúng schema (doc -> paragraph -> text)
+                        if (tipTapEditor.commands && typeof tipTapEditor.commands.setContent === "function") {
+                            const docJson = {
+                                type: "doc",
+                                content: text.split(/\r?\n/).map(line =>
+                                    line.length > 0
+                                        ? { type: "paragraph", content: [{ type: "text", text: line }] }
+                                        : { type: "paragraph" }
+                                )
+                            };
+                            tipTapEditor.commands.setContent(docJson, true);
+                        }
+                        let afterSet = (inputEl.innerText || inputEl.textContent || "").trim();
+                        // Phương án 2: gọi view.pasteText(text) của ProseMirror EditorView
+                        if (afterSet.length < text.trim().length * 0.7 && tipTapEditor.view && typeof tipTapEditor.view.pasteText === "function") {
+                            if (typeof tipTapEditor.commands?.clearContent === "function") {
+                                tipTapEditor.commands.clearContent(false);
+                            }
+                            tipTapEditor.view.focus();
+                            tipTapEditor.view.pasteText(text);
+                        }
+                    } else if (rawEl && rawEl.pmViewDesc && rawEl.pmViewDesc.view && typeof rawEl.pmViewDesc.view.pasteText === "function") {
+                        rawEl.pmViewDesc.view.focus();
+                        rawEl.pmViewDesc.view.pasteText(text);
                     }
-                } catch (e) { }
+                } catch (e) {
+                    console.warn("[ESF AI] Lỗi nạp TipTap editor trên Grok:", e);
+                }
 
                 let curGrokText = (inputEl.innerText || inputEl.textContent || "").trim();
                 if (curGrokText.length < text.trim().length * 0.7) {
@@ -984,6 +1013,7 @@
                 }
                 if (curGrokText.length >= text.trim().length * 0.7) {
                     pastedCleanly = true;
+                    console.log(`[ESF AI] Đã nạp đủ prompt vào Grok TipTap editor (${curGrokText.length} ký tự).`);
                 }
             }
 
@@ -4827,21 +4857,12 @@ if (typeof GM_registerMenuCommand === "function") {
                     document.querySelector("button[type='submit']");
             },
             isGenerating() {
+                // Chỉ kiểm tra các nút Stop/Cancel rõ ràng — KHÔNG dùng button:has(svg rect) vì nút Voice Waveform (||||) trên Grok cũng dùng thẻ <rect>!
                 const stopBtns = document.querySelectorAll(
                     "button[aria-label='Stop'], button[aria-label='Cancel'], button[aria-label*='Stop' i], button[aria-label*='Cancel' i], button[aria-label*='Dừng' i], button[data-testid*='stop' i], button[data-testid*='cancel' i]"
                 );
                 for (const btn of stopBtns) {
                     if (isElementVisible(btn)) return true;
-                }
-
-                // Kiểm tra nút Stop dạng hình vuông (<rect>) chỉ trong vùng composer/form của Grok
-                const inputEl = this.getInputElement();
-                const composerScope = (inputEl && inputEl.closest("form, div.query-bar, [class*='query-bar']")) || document.querySelector("form, div.query-bar, [class*='query-bar']");
-                if (composerScope) {
-                    const rectBtns = composerScope.querySelectorAll("button:has(svg rect), button:has(rect), button:has(svg [class*='square'])");
-                    for (const btn of rectBtns) {
-                        if (isElementVisible(btn)) return true;
-                    }
                 }
 
                 const queryBarLoading = document.querySelector("div.query-bar [class*='spin'], div.query-bar [class*='pulse'], [class*='query-bar'] [class*='spin'], [class*='query-bar'] [class*='pulse']");
