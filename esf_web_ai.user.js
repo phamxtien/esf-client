@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ESF AI - Universal Web AI Bridge
 // @namespace    https://github.com/phamxtien/esf
-// @version      1.9.27
+// @version      1.9.28
 // @description  Cầu nối truyền nhận câu lệnh 2 chiều giữa LibreOffice ESF AI / Mobile PWA và các trang Web AI - Hỗ trợ chụp nội dung tab trình duyệt (Alt+S), Multi-Agent Flow & HTML to Markdown Engine
 // @author       Pham Xuan Tien
 // @updateURL    https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js
@@ -33,7 +33,7 @@
     // Ngăn chặn chạy trong iframe
     if (window.top !== window.self) return;
 
-    const SCRIPT_VERSION = "1.9.27";
+    const SCRIPT_VERSION = "1.9.28";
     const USERSCRIPT_REMOTE_URL = "https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js";
     const BRIDGE_URL = "http://127.0.0.1:18888";
     const isMobileBrowser = /Android|iPhone|iPad|iPod|Mobile/i.test((typeof navigator !== "undefined" && navigator.userAgent) || "");
@@ -953,26 +953,64 @@
                 } catch (e) { }
             }
 
-            // Với ChatGPT / Grok / ProseMirror: Ưu tiên giả lập Paste Event với cả plain text và HTML paragraph
-            let pasteSuccess = false;
-            try {
-                const dt = new DataTransfer();
-                dt.setData("text/plain", text);
-                const htmlPayload = text.split("\n").map(l => `<p>${l.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") || "<br>"}</p>`).join("");
-                dt.setData("text/html", htmlPayload);
-                const pasteEvt = new ClipboardEvent("paste", {
-                    clipboardData: dt,
-                    bubbles: true,
-                    cancelable: true
-                });
-                pasteSuccess = inputEl.dispatchEvent(pasteEvt);
-            } catch (e) { }
+            const isGrokOrTiptap = currentPlatform === "grok" || inputEl.classList.contains("tiptap");
+
+            // 3a. Với Grok / TipTap ProseMirror: ưu tiên API nội bộ pasteText hoặc Paste Event thuần text/plain
+            // (TUYỆT ĐỐI tránh execCommand("insertText") có ký tự '\n' vì TipTap coi '\n' là phím Enter và gửi cụt ngay dòng 1!)
+            let pastedCleanly = false;
+            if (isGrokOrTiptap) {
+                try {
+                    const rawEl = inputEl.wrappedJSObject || inputEl;
+                    const pmView = rawEl.pmViewDesc && rawEl.pmViewDesc.view;
+                    if (pmView && typeof pmView.pasteText === "function") {
+                        pmView.focus();
+                        pmView.pasteText(text);
+                    }
+                } catch (e) { }
+
+                let curGrokText = (inputEl.innerText || inputEl.textContent || "").trim();
+                if (curGrokText.length < text.trim().length * 0.7) {
+                    try {
+                        const dtPlain = new DataTransfer();
+                        dtPlain.setData("text/plain", text);
+                        const pastePlainEvt = new ClipboardEvent("paste", {
+                            clipboardData: dtPlain,
+                            bubbles: true,
+                            cancelable: true
+                        });
+                        inputEl.dispatchEvent(pastePlainEvt);
+                        curGrokText = (inputEl.innerText || inputEl.textContent || "").trim();
+                    } catch (e) { }
+                }
+                if (curGrokText.length >= text.trim().length * 0.7) {
+                    pastedCleanly = true;
+                }
+            }
+
+            // 3b. Với ChatGPT / Claude / ProseMirror: giả lập Paste Event với cả plain text và HTML paragraph
+            if (!pastedCleanly) {
+                try {
+                    const dt = new DataTransfer();
+                    dt.setData("text/plain", text);
+                    const htmlPayload = text.split("\n").map(l => `<p>${l.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") || "<br>"}</p>`).join("");
+                    dt.setData("text/html", htmlPayload);
+                    const pasteEvt = new ClipboardEvent("paste", {
+                        clipboardData: dt,
+                        bubbles: true,
+                        cancelable: true
+                    });
+                    inputEl.dispatchEvent(pasteEvt);
+                } catch (e) { }
+            }
 
             let curText = (inputEl.innerText || inputEl.textContent || "").trim();
+            if (curText.length >= text.trim().length * 0.7) {
+                pastedCleanly = true;
+            }
 
-            // Với văn bản ngắn (<1200 ký tự), thử dùng execCommand("insertText")
+            // Với văn bản ngắn (<1200 ký tự) trên nền tảng không phải Grok/TipTap, thử dùng execCommand("insertText")
             // Với văn bản dài (>=1200 ký tự), TUYỆT ĐỐI KHÔNG gọi execCommand("insertText") vì Chromium sẽ treo main thread hàng chục giây!
-            if (curText.length < text.trim().length * 0.7) {
+            if (!pastedCleanly && !isGrokOrTiptap) {
                 if (text.length < 1200) {
                     try {
                         document.execCommand("insertText", false, text);
@@ -981,7 +1019,7 @@
                 }
             }
 
-            // Phương pháp chính cho văn bản dài: Dựng DOM <p> siêu tốc qua DocumentFragment (<10ms, 100% không lag/đơ trình duyệt)
+            // Phương pháp chính cho văn bản dài (hoặc fallback khi paste không được bắt): Dựng DOM <p> siêu tốc qua DocumentFragment
             if (curText.length < text.trim().length * 0.7) {
                 while (inputEl.firstChild) {
                     inputEl.removeChild(inputEl.firstChild);
@@ -1011,13 +1049,15 @@
                 sel.addRange(rng);
             } catch (e) { }
 
-            // Phát các input event tương thích framework (React / ProseMirror / TipTap / Lexical)
+            // Phát các input event tương thích framework (tránh phát beforeinput insertText có '\n' lên TipTap đã nạp đủ)
             inputEl.dispatchEvent(new Event("input", { bubbles: true }));
             inputEl.dispatchEvent(new Event("change", { bubbles: true }));
-            try {
-                inputEl.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: text }));
-                inputEl.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
-            } catch (e) { }
+            if (!pastedCleanly && !isGrokOrTiptap) {
+                try {
+                    inputEl.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: text }));
+                    inputEl.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+                } catch (e) { }
+            }
 
             const parentComp = inputEl.closest("form, [data-testid*='composer'], [data-testid='composer-background'], div.query-bar, [class*='query-bar'], [data-test-id='chat-input-wrapper'], .fai-BebopLiteChatInput, #m365-chat-input-shared-container");
             if (parentComp) {
@@ -4764,7 +4804,8 @@ if (typeof GM_registerMenuCommand === "function") {
         grok: {
             getInputElement() {
                 // Grok dùng TipTap/ProseMirror contenteditable div, KHÔNG phải textarea
-                return document.querySelector("div[aria-label='Ask Grok anything']") ||
+                return document.querySelector("div[aria-label='Message Grok']") ||
+                    document.querySelector("div[aria-label='Ask Grok anything']") ||
                     document.querySelector("div.tiptap.ProseMirror") ||
                     document.querySelector("div.tiptap") ||
                     document.querySelector("div.query-bar-editor") ||
@@ -4786,28 +4827,33 @@ if (typeof GM_registerMenuCommand === "function") {
                     document.querySelector("button[type='submit']");
             },
             isGenerating() {
-                const stopBtn = document.querySelector("button[aria-label='Stop']") ||
-                    document.querySelector("button[aria-label='Cancel']") ||
-                    document.querySelector("button[aria-label*='Stop' i]") ||
-                    document.querySelector("button[aria-label*='Cancel' i]") ||
-                    document.querySelector("button[aria-label*='Dừng' i]") ||
-                    document.querySelector("button[data-testid*='stop' i]") ||
-                    document.querySelector("button[data-testid*='cancel' i]") ||
-                    document.querySelector("div.query-bar button:has(rect)") ||
-                    document.querySelector("[class*='query-bar'] button:has(rect)") ||
-                    document.querySelector("button:has(svg rect)") ||
-                    document.querySelector("button:has(svg [class*='square'])");
-                if (stopBtn) return true;
+                const stopBtns = document.querySelectorAll(
+                    "button[aria-label='Stop'], button[aria-label='Cancel'], button[aria-label*='Stop' i], button[aria-label*='Cancel' i], button[aria-label*='Dừng' i], button[data-testid*='stop' i], button[data-testid*='cancel' i]"
+                );
+                for (const btn of stopBtns) {
+                    if (isElementVisible(btn)) return true;
+                }
 
-                const queryBarLoading = document.querySelector("div.query-bar [class*='spin'], div.query-bar [class*='pulse'], [class*='query-bar'] [class*='spin'], [class*='query-bar'] [class*='pulse'], .animate-spin");
-                if (queryBarLoading) return true;
+                // Kiểm tra nút Stop dạng hình vuông (<rect>) chỉ trong vùng composer/form của Grok
+                const inputEl = this.getInputElement();
+                const composerScope = (inputEl && inputEl.closest("form, div.query-bar, [class*='query-bar']")) || document.querySelector("form, div.query-bar, [class*='query-bar']");
+                if (composerScope) {
+                    const rectBtns = composerScope.querySelectorAll("button:has(svg rect), button:has(rect), button:has(svg [class*='square'])");
+                    for (const btn of rectBtns) {
+                        if (isElementVisible(btn)) return true;
+                    }
+                }
+
+                const queryBarLoading = document.querySelector("div.query-bar [class*='spin'], div.query-bar [class*='pulse'], [class*='query-bar'] [class*='spin'], [class*='query-bar'] [class*='pulse']");
+                if (queryBarLoading && isElementVisible(queryBarLoading)) return true;
 
                 // Kiểm tra con trỏ nhấp nháy / hiệu ứng typing ở cuối tin nhắn phản hồi của Assistant
                 try {
                     const msgs = this._getAssistantMessages();
                     if (msgs.length > 0) {
                         const lastMsg = msgs[msgs.length - 1];
-                        if (lastMsg && lastMsg.querySelector(".animate-pulse, [class*='cursor'], [class*='typing'], span.cursor, span.typing-dot")) {
+                        const pulseEl = lastMsg && lastMsg.querySelector(".animate-pulse, [class*='cursor'], [class*='typing'], span.cursor, span.typing-dot");
+                        if (pulseEl && isElementVisible(pulseEl)) {
                             return true;
                         }
                     }
@@ -4827,29 +4873,42 @@ if (typeof GM_registerMenuCommand === "function") {
             // Hàm nội bộ: lấy danh sách các khối tin nhắn của Assistant trên Grok
             _getAssistantMessages() {
                 const inputEl = this.getInputElement();
+                const isExcluded = (el) => {
+                    if (!el) return true;
+                    if (inputEl && (inputEl.contains(el) || el.contains(inputEl) || el === inputEl)) return true;
+                    if (el.closest("nav, aside, [role='navigation'], form, [class*='query-bar'], [class*='input-container'], [class*='composer-bar'], [data-testid*='composer'], [data-testid='user-message']")) return true;
+                    if (el.matches("[data-testid='user-message']")) return true;
+                    return false;
+                };
 
-                // 1. Tìm các message bubble của Grok (ưu tiên số 1: bao trọn toàn bộ nội dung cả code lẫn text/table)
+                // 0. Grok UI mới (Streamdown): khối phản hồi AI dùng class sd:space-y-* / sd:whitespace-normal
+                let sdBlocks = Array.from(document.querySelectorAll(
+                    "[class*='sd:space-y-'], [class*='sd:whitespace-normal'], [data-testid='assistant-message'], [data-testid='model-message']"
+                )).filter(el => !isExcluded(el) && ((el.innerText || el.textContent || "").trim().length > 0 || el.querySelector("img, pre, code, table")));
+                if (sdBlocks.length > 0) {
+                    sdBlocks = sdBlocks.filter(el => !sdBlocks.some(other => other !== el && other.contains(el)));
+                    if (sdBlocks.length > 0) return sdBlocks;
+                }
+
+                // 1. Tìm các message bubble của Grok (giao diện cũ)
                 let bubbles = Array.from(document.querySelectorAll(".message-bubble, [class*='message-bubble']"));
                 if (bubbles.length > 0) {
                     bubbles = bubbles.filter(el => {
-                        if (inputEl && (inputEl.contains(el) || el.contains(inputEl) || el === inputEl)) return false;
-                        if (el.closest("form, [class*='query-bar'], [class*='input-container'], [class*='composer-bar'], [data-testid*='composer']")) return false;
+                        if (isExcluded(el)) return false;
                         // Phân biệt: User prompt nằm trong items-end, Assistant response nằm trong items-start
                         const userParent = el.closest(".items-end, [class*='items-end'], .justify-end, [class*='justify-end']");
                         const aiParent = el.closest(".items-start, [class*='items-start'], .justify-start, [class*='justify-start']");
                         if (userParent && !aiParent) return false;
                         return (el.innerText || el.textContent || "").trim().length > 0 || el.querySelector("img, pre, code, table");
                     });
-                    // Loại bỏ phần tử con nằm lồng trong phần tử cha khác
                     bubbles = bubbles.filter(el => !bubbles.some(other => other !== el && other.contains(el)));
                     if (bubbles.length > 0) return bubbles;
                 }
 
-                // 2. Fallback: tìm theo layout flex items-start (AI response containers trên Grok)
+                // 2. Fallback: tìm theo layout flex items-start (AI response containers trên Grok cũ)
                 let aiContainers = Array.from(document.querySelectorAll("div.items-start, [class*='items-start']"));
                 aiContainers = aiContainers.filter(el => {
-                    if (inputEl && (inputEl.contains(el) || el.contains(inputEl) || el === inputEl)) return false;
-                    if (el.closest("form, [class*='query-bar'], [class*='input-container'], [class*='composer-bar'], [data-testid*='composer']")) return false;
+                    if (isExcluded(el)) return false;
                     return el.querySelector(".prose, [class*='prose'], pre, code, p, table, [class*='message']");
                 });
                 aiContainers = aiContainers.filter(el => !aiContainers.some(other => other !== el && other.contains(el)));
@@ -4857,15 +4916,14 @@ if (typeof GM_registerMenuCommand === "function") {
 
                 // 3. Fallback: tìm các khối .prose nhưng gom nhóm theo container cha chung
                 const proseList = Array.from(document.querySelectorAll(".prose, [class*='prose']")).filter(el => {
-                    if (inputEl && (inputEl.contains(el) || el.contains(inputEl) || el === inputEl)) return false;
-                    if (el.closest("form, [class*='query-bar'], [class*='input-container'], [class*='composer-bar'], [data-testid*='composer']")) return false;
+                    if (isExcluded(el)) return false;
                     return (el.innerText || el.textContent || "").trim().length > 5 || el.querySelector("img, pre, table");
                 });
                 if (proseList.length > 0) {
                     const containerSet = new Set();
                     proseList.forEach(p => {
                         const parentMsg = p.closest(".message-bubble, [class*='message-bubble'], div[class*='message'], div[class*='turn'], main > div") || p.parentElement;
-                        if (parentMsg) containerSet.add(parentMsg);
+                        if (parentMsg && !isExcluded(parentMsg)) containerSet.add(parentMsg);
                     });
                     const parentArray = Array.from(containerSet).filter(el => !Array.from(containerSet).some(other => other !== el && other.contains(el)));
                     if (parentArray.length > 0) return parentArray;
