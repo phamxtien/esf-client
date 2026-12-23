@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Blogger AI Writer - Universal Web AI Bridge
 // @namespace    https://efficientsmartflow.blogspot.com/
-// @version      1.0.9
+// @version      1.0.10
 // @description  Kết nối trực tiếp màn hình soạn bài Blogger với Web AI (ChatGPT, Claude, Gemini, DeepSeek, Grok, Qwen, Copilot) đang mở trên Google Chrome qua Tampermonkey.
 // @author       Pham Xuan Tien
 // @updateURL    https://raw.githubusercontent.com/phamxtien/esf-client/main/blogger_web_ai.user.js
@@ -36,7 +36,7 @@
 
     if (window.top !== window.self) return;
 
-    const SCRIPT_VERSION = '1.0.9';
+    const SCRIPT_VERSION = '1.0.10';
     const USERSCRIPT_REMOTE_URL = 'https://raw.githubusercontent.com/phamxtien/esf-client/main/blogger_web_ai.user.js';
     const HB_PREFIX = 'bwai_hb_';
     const TASK_KEY = 'bwai_task';
@@ -2910,31 +2910,11 @@
         const bd = document.createElement('div');
         bd.className = 'bd';
 
-        // 1. Chọn Web AI
-        const fPlat = document.createElement('div');
-        fPlat.className = 'fld';
-        const lPlat = document.createElement('label');
-        lPlat.textContent = '1. Chọn Web AI đang mở';
-        const refreshBtn = document.createElement('button');
-        refreshBtn.className = 'btn-secondary';
-        refreshBtn.type = 'button';
-        refreshBtn.textContent = '↻ Làm mới';
-        refreshBtn.style.padding = '2px 8px';
-        lPlat.appendChild(refreshBtn);
-
-        const selPlat = document.createElement('select');
-        const quickLinks = document.createElement('div');
-        quickLinks.className = 'quick-links';
-        fPlat.appendChild(lPlat);
-        fPlat.appendChild(selPlat);
-        fPlat.appendChild(quickLinks);
-        bd.appendChild(fPlat);
-
-        // 2. Kiểu bài viết + Giọng văn & Ngôn ngữ
+        // 1. Kiểu bài viết + Giọng văn & Ngôn ngữ
         const fPreset = document.createElement('div');
         fPreset.className = 'fld';
         const lPreset = document.createElement('label');
-        lPreset.textContent = '2. Kiểu bài viết';
+        lPreset.textContent = '1. Kiểu bài viết';
         const selPreset = document.createElement('select');
         for (const grp of PRESET_GROUPS) {
             const og = document.createElement('optgroup');
@@ -2985,11 +2965,11 @@
         fPreset.appendChild(subRow);
         bd.appendChild(fPreset);
 
-        // 3. Prompt chính
+        // 2. Prompt chính
         const fPrompt = document.createElement('div');
         fPrompt.className = 'fld';
         const lPrompt = document.createElement('label');
-        lPrompt.textContent = '3. Yêu cầu / Chủ đề bài viết *';
+        lPrompt.textContent = '2. Yêu cầu / Chủ đề bài viết *';
         const taPrompt = document.createElement('textarea');
         taPrompt.rows = 4;
         taPrompt.placeholder = 'Ví dụ: Viết bài chia sẻ kinh nghiệm làm việc hiệu quả... hoặc bài ra mắt dịch vụ mới của công ty...';
@@ -2998,11 +2978,11 @@
         fPrompt.appendChild(taPrompt);
         bd.appendChild(fPrompt);
 
-        // 4. Context tham khảo + Đính kèm file
+        // 3. Context tham khảo + Đính kèm file
         const fCtx = document.createElement('div');
         fCtx.className = 'fld';
         const lCtx = document.createElement('label');
-        lCtx.textContent = '4. Thông tin nền / Context';
+        lCtx.textContent = '3. Thông tin nền / Context';
         const spCtx = document.createElement('span');
         spCtx.className = 'hint';
         spCtx.textContent = '(tùy chọn)';
@@ -3054,7 +3034,7 @@
         fCtx.appendChild(attachBar);
         bd.appendChild(fCtx);
 
-        // 5. Tùy chọn chèn vào Blogger
+        // Tùy chọn chèn vào Blogger
         const chkBox = document.createElement('div');
         chkBox.className = 'chk-row';
 
@@ -3080,6 +3060,26 @@
         chkBox.appendChild(cHtmlView.lb);
         chkBox.appendChild(cReplace.lb);
         bd.appendChild(chkBox);
+
+        // 4. Chọn Web AI đang mở (ngay trên nút Write)
+        const fPlat = document.createElement('div');
+        fPlat.className = 'fld';
+        const lPlat = document.createElement('label');
+        lPlat.textContent = '4. Chọn Web AI đang mở';
+        const refreshBtn = document.createElement('button');
+        refreshBtn.className = 'btn-secondary';
+        refreshBtn.type = 'button';
+        refreshBtn.textContent = '↻ Làm mới';
+        refreshBtn.style.padding = '2px 8px';
+        lPlat.appendChild(refreshBtn);
+
+        const selPlat = document.createElement('select');
+        const quickLinks = document.createElement('div');
+        quickLinks.className = 'quick-links';
+        fPlat.appendChild(lPlat);
+        fPlat.appendChild(selPlat);
+        fPlat.appendChild(quickLinks);
+        bd.appendChild(fPlat);
 
         // 6. Nút Write, Hủy & Tạo Permalink nhanh từ Title hiện tại
         const btnRow = document.createElement('div');
@@ -3226,6 +3226,7 @@
         });
 
         uiEls.getAttachedFiles = () => attachedFiles;
+        uiEls.renderFileChips = renderFileChips;
 
         function saveUiState(extra = {}) {
             try {
@@ -3446,6 +3447,8 @@
             a.title = onlineIds.has(p.id) ? `${p.label} đang kết nối` : `Mở tab ${p.label}`;
             uiEls.quickLinks.appendChild(a);
         }
+
+        if (uiEls.renderFileChips) uiEls.renderFileChips();
     }
 
     function buildFullPrompt(userPrompt, contextText, presetKey, toneKey, langKey, wantMeta) {
