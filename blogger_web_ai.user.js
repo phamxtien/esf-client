@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Blogger AI Writer - Universal Web AI Bridge
 // @namespace    https://efficientsmartflow.blogspot.com/
-// @version      1.0.10
+// @version      1.0.11
 // @description  Kết nối trực tiếp màn hình soạn bài Blogger với Web AI (ChatGPT, Claude, Gemini, DeepSeek, Grok, Qwen, Copilot) đang mở trên Google Chrome qua Tampermonkey.
 // @author       Pham Xuan Tien
 // @updateURL    https://raw.githubusercontent.com/phamxtien/esf-client/main/blogger_web_ai.user.js
@@ -36,7 +36,7 @@
 
     if (window.top !== window.self) return;
 
-    const SCRIPT_VERSION = '1.0.10';
+    const SCRIPT_VERSION = '1.0.11';
     const USERSCRIPT_REMOTE_URL = 'https://raw.githubusercontent.com/phamxtien/esf-client/main/blogger_web_ai.user.js';
     const HB_PREFIX = 'bwai_hb_';
     const TASK_KEY = 'bwai_task';
@@ -3471,7 +3471,7 @@
         if (wantMeta) {
             parts.push(
                 'Hãy viết đầy đủ bài viết hoàn chỉnh theo đúng cấu trúc 4 phần sau (không thêm lời chào thừa ở đầu, không dừng giữa chừng):\n' +
-                'TITLE: Tiêu đề bài viết ngắn gọn, thu hút\n' +
+                'TITLE: Tiêu đề bài viết chuẩn SEO, súc tích, chứa từ khóa chính, độ dài lý tưởng 45–58 ký tự (tuyệt đối tối đa 60 ký tự để không bị cắt trên Google/Bing)\n' +
                 'LABELS: 2 đến 3 nhãn ngắn cách nhau bởi dấu phẩy\n' +
                 'DESCRIPTION: Mô tả tìm kiếm (Search Description) chuẩn SEO, súc tích, tối đa 145 ký tự\n' +
                 'CONTENT:\n' +
@@ -3491,7 +3491,10 @@
             const titleEl = findTitleInput();
             if (titleEl) {
                 setNativeInputValue(titleEl, parsed.title);
-                msgs.push('đã điền Tiêu đề');
+                const titleLen = parsed.title.length;
+                msgs.push(titleLen > 60
+                    ? `đã điền Tiêu đề (${titleLen} ký tự — nên rút ≤ 60)`
+                    : `đã điền Tiêu đề (${titleLen} ký tự)`);
             }
         }
         if (uiEls.chkAutoTitle.checked && parsed.labels) {
