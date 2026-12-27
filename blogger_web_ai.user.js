@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Blogger AI Writer - Universal Web AI Bridge
 // @namespace    https://efficientsmartflow.blogspot.com/
-// @version      1.0.12
+// @version      1.0.13
 // @description  Kết nối trực tiếp màn hình soạn bài Blogger với Web AI (ChatGPT, Claude, Gemini, DeepSeek, Grok, Qwen, Copilot) đang mở trên Google Chrome qua Tampermonkey.
 // @author       Pham Xuan Tien
 // @updateURL    https://raw.githubusercontent.com/phamxtien/esf-client/main/blogger_web_ai.user.js
@@ -36,7 +36,7 @@
 
     if (window.top !== window.self) return;
 
-    const SCRIPT_VERSION = '1.0.12';
+    const SCRIPT_VERSION = '1.0.13';
     const USERSCRIPT_REMOTE_URL = 'https://raw.githubusercontent.com/phamxtien/esf-client/main/blogger_web_ai.user.js';
     const HB_PREFIX = 'bwai_hb_';
     const TASK_KEY = 'bwai_task';
@@ -327,6 +327,16 @@
         } catch (_) {
             return xmlStr.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
         }
+    }
+
+    function encodeUtf8ToDataUrl(text, mime = 'text/plain') {
+        const bytes = new TextEncoder().encode(String(text || ''));
+        let binary = '';
+        const chunkSize = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+        }
+        return `data:${mime};charset=utf-8;base64,${btoa(binary)}`;
     }
 
     function readFileAsDataUrl(file) {
@@ -1555,6 +1565,26 @@
             await sleep(attachments.length > 1 ? 800 : 400);
         }
 
+        function getChatGptErrorBanners() {
+            if (currentPlatform !== 'chatgpt') return [];
+            const errRe = /message\s+you\s+submitted\s+was\s+too\s+long|something\s+went\s+wrong|network\s+error|you['’]?ve\s+reached|usage\s+limit|too\s+many\s+requests|unable\s+to\s+load|failed\s+to\s+upload/i;
+            const candidates = Array.from(document.querySelectorAll(
+                '[role="alert"], .text-token-text-error, [class*="text-red"], [class*="border-red"]'
+            ));
+            const seen = new Set();
+            const hits = [];
+            for (const el of candidates) {
+                if (!isVisible(el)) continue;
+                const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                if (!txt || txt.length > 400 || seen.has(txt)) continue;
+                if (errRe.test(txt)) {
+                    seen.add(txt);
+                    hits.push(txt);
+                }
+            }
+            return hits;
+        }
+
         async function runPromptOnWebAI(promptText, taskId, attachments = []) {
             const adapter = Adapters[currentPlatform];
             if (!adapter) throw new Error('Không hỗ trợ nền tảng ' + currentPlatform);
@@ -1604,8 +1634,15 @@
             if (hasAttachments && sendBtn && !isSendButtonEnabled(sendBtn)) {
                 throw new Error(`Tệp đính kèm chưa tải xong trên ${currentPlatform} (nút Gửi vẫn bị khóa). Vui lòng kiểm tra tab ${currentPlatform} rồi thử lại.`);
             }
+            const initialChatGptErrCount = getChatGptErrorBanners().length;
             clickSend(sendBtn, inputEl);
             await sleep(850);
+            if (currentPlatform === 'chatgpt') {
+                const earlyErrs = getChatGptErrorBanners();
+                if (earlyErrs.length > initialChatGptErrCount) {
+                    throw new Error('ChatGPT báo lỗi: ' + earlyErrs[earlyErrs.length - 1]);
+                }
+            }
             // Chỉ thử gửi lại nếu AI CHƯA bắt đầu sinh phản hồi và khung nhập vẫn còn nguyên prompt
             const alreadyStarted = adapter.isGenerating() ||
                 adapter.getMessageEls().length > initialCount ||
@@ -1669,6 +1706,12 @@
             try {
                 while (Date.now() - startTs < maxWaitMs) {
                     if (cancelledTask) throw new Error('Người dùng đã hủy tác vụ.');
+                    if (currentPlatform === 'chatgpt') {
+                        const liveErrs = getChatGptErrorBanners();
+                        if (liveErrs.length > initialChatGptErrCount) {
+                            throw new Error('ChatGPT báo lỗi: ' + liveErrs[liveErrs.length - 1]);
+                        }
+                    }
 
                     const els = adapter.getMessageEls();
                     const curCount = els.length;
@@ -3769,26 +3812,80 @@
         }
 
         const ctxParts = [];
-        if (rawContextText) ctxParts.push(rawContextText);
         const binaryAttachments = [];
         const attachedFileNames = [];
-        // Hướng A: Mọi file tài liệu văn bản đã trích xuất sạch (.txt, .md, .docx, .odt, .ods, .csv...)
-        // đều nhúng thẳng vào prompt (ổn định 100% trên cả ChatGPT, Claude, Gemini).
-        // Chỉ upload file nhị phân cho PDF, Ảnh hoặc tệp không trích xuất được văn bản.
-        for (const f of files) {
-            if (f.kind === 'text' && f.text) {
-                ctxParts.push(`--- NỘI DUNG FILE: ${f.name} ---\n${f.text}`);
-            } else if (f.dataUrl) {
-                binaryAttachments.push({ name: f.name, mime: f.mime, dataUrl: f.dataUrl });
-                attachedFileNames.push(f.name);
+        const CHATGPT_MAX_INLINE_TEXT_CHARS = 12000;
+        const CHATGPT_MAX_INLINE_PROMPT_CHARS = 15000;
+
+        if (platform === 'chatgpt') {
+            // Riêng ChatGPT (cơ chế Hybrid chống lỗi "The message you submitted was too long"):
+            // - Văn bản ngắn (tổng <= 12.000 ký tự): nhúng thẳng vào prompt.
+            // - File văn bản dài (> 12.000 ký tự) hoặc ô Context quá dài: tự động chuyển sang gửi tệp đính kèm thật.
+            // - Riêng .odt / .ods dài > 12.000 ký tự: đóng gói phần text trích xuất thành .txt để ChatGPT nhận ổn định.
+            let inlineCharsUsed = 0;
+            if (rawContextText) {
+                if (rawContextText.length > CHATGPT_MAX_INLINE_TEXT_CHARS) {
+                    binaryAttachments.push({
+                        name: 'context_notes.md',
+                        mime: 'text/markdown',
+                        dataUrl: encodeUtf8ToDataUrl(rawContextText, 'text/markdown')
+                    });
+                    attachedFileNames.push('context_notes.md');
+                } else {
+                    ctxParts.push(rawContextText);
+                    inlineCharsUsed += rawContextText.length;
+                }
+            }
+
+            for (const f of files) {
+                if (f.kind === 'text' && f.text) {
+                    if (!f.truncated && (inlineCharsUsed + f.text.length <= CHATGPT_MAX_INLINE_TEXT_CHARS)) {
+                        ctxParts.push(`--- NỘI DUNG FILE: ${f.name} ---\n${f.text}`);
+                        inlineCharsUsed += f.text.length;
+                    } else {
+                        const ext = (String(f.name || '').split('.').pop() || '').toLowerCase();
+                        if (ext === 'odt' || ext === 'ods' || !f.dataUrl) {
+                            const txtName = f.name + '.txt';
+                            binaryAttachments.push({
+                                name: txtName,
+                                mime: 'text/plain',
+                                dataUrl: encodeUtf8ToDataUrl(f.text, 'text/plain')
+                            });
+                            attachedFileNames.push(txtName);
+                        } else {
+                            binaryAttachments.push({
+                                name: f.name,
+                                mime: f.mime || 'text/plain',
+                                dataUrl: f.dataUrl
+                            });
+                            attachedFileNames.push(f.name);
+                        }
+                    }
+                } else if (f.dataUrl) {
+                    binaryAttachments.push({ name: f.name, mime: f.mime, dataUrl: f.dataUrl });
+                    attachedFileNames.push(f.name);
+                }
+            }
+        } else {
+            // Các nền tảng khác (Claude, Gemini, DeepSeek, Grok, Qwen, Copilot):
+            // Nhúng thẳng toàn bộ file văn bản đã trích xuất, chỉ upload file nhị phân (PDF/Ảnh).
+            if (rawContextText) ctxParts.push(rawContextText);
+            for (const f of files) {
+                if (f.kind === 'text' && f.text) {
+                    ctxParts.push(`--- NỘI DUNG FILE: ${f.name} ---\n${f.text}`);
+                } else if (f.dataUrl) {
+                    binaryAttachments.push({ name: f.name, mime: f.mime, dataUrl: f.dataUrl });
+                    attachedFileNames.push(f.name);
+                }
             }
         }
+
         if (attachedFileNames.length) {
-            ctxParts.push(`Hãy đọc và khai thác trực tiếp nội dung từ các tệp đã được đính kèm trong tin nhắn này: ${attachedFileNames.join(', ')}.`);
+            ctxParts.push(`Hãy đọc và khai thác trực tiếp toàn bộ nội dung từ các tệp đã được đính kèm trong tin nhắn này: ${attachedFileNames.join(', ')}.`);
         }
 
         const taskId = 'bw_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
-        const fullPrompt = buildFullPrompt(
+        let fullPrompt = buildFullPrompt(
             userPrompt,
             ctxParts.join('\n\n'),
             uiEls.selPreset.value,
@@ -3796,6 +3893,17 @@
             uiEls.selLang.value,
             uiEls.chkAutoTitle.checked
         );
+
+        // Chốt chặn cuối riêng cho ChatGPT: nếu tổng prompt vẫn vượt 15.000 ký tự thì gói phần prompt dài thành tệp đính kèm
+        if (platform === 'chatgpt' && fullPrompt.length > CHATGPT_MAX_INLINE_PROMPT_CHARS) {
+            const ctxBundleName = 'blogger_prompt_context.md';
+            binaryAttachments.push({
+                name: ctxBundleName,
+                mime: 'text/markdown',
+                dataUrl: encodeUtf8ToDataUrl(fullPrompt, 'text/markdown')
+            });
+            fullPrompt = `Hãy đọc toàn bộ yêu cầu, cấu trúc định dạng đầu ra và tài liệu tham chiếu trong tệp đính kèm \`${ctxBundleName}\` rồi thực hiện đầy đủ, chính xác tất cả chỉ dẫn trong đó.`;
+        }
 
         activeTask = { taskId, platform, startedAt: Date.now() };
         uiEls.writeBtn.disabled = true;
