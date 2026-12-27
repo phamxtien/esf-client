@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ESF AI - Universal Web AI Bridge
 // @namespace    https://github.com/phamxtien/esf
-// @version      1.9.32
+// @version      1.9.33
 // @description  Cầu nối truyền nhận câu lệnh 2 chiều giữa LibreOffice ESF AI / Mobile PWA và các trang Web AI - Hỗ trợ chụp nội dung tab trình duyệt (Alt+S), Multi-Agent Flow & HTML to Markdown Engine
 // @author       Pham Xuan Tien
 // @updateURL    https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js
@@ -33,7 +33,7 @@
     // Ngăn chặn chạy trong iframe
     if (window.top !== window.self) return;
 
-    const SCRIPT_VERSION = "1.9.32";
+    const SCRIPT_VERSION = "1.9.33";
     const USERSCRIPT_REMOTE_URL = "https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js";
     const BRIDGE_URL = "http://127.0.0.1:18888";
     const isMobileBrowser = /Android|iPhone|iPad|iPod|Mobile/i.test((typeof navigator !== "undefined" && navigator.userAgent) || "");
@@ -1137,6 +1137,36 @@
         targetEl.dispatchEvent(new KeyboardEvent("keydown", evOpts));
         targetEl.dispatchEvent(new KeyboardEvent("keypress", evOpts));
         targetEl.dispatchEvent(new KeyboardEvent("keyup", evOpts));
+    }
+
+    function _encodeUtf8ToDataUrl(text, mime = "text/plain") {
+        const bytes = new TextEncoder().encode(String(text || ""));
+        let binary = "";
+        const chunkSize = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+        }
+        return `data:${mime};charset=utf-8;base64,${btoa(binary)}`;
+    }
+
+    function getChatGptErrorBanners() {
+        if (currentPlatform !== "chatgpt") return [];
+        const errRe = /message\s+you\s+submitted\s+was\s+too\s+long|something\s+went\s+wrong|network\s+error|you['’]?ve\s+reached|usage\s+limit|too\s+many\s+requests|unable\s+to\s+load|failed\s+to\s+upload/i;
+        const candidates = Array.from(document.querySelectorAll(
+            '[role="alert"], .text-token-text-error, [class*="text-red"], [class*="border-red"]'
+        ));
+        const seen = new Set();
+        const hits = [];
+        for (const el of candidates) {
+            if (!_isAttachmentElVisible(el)) continue;
+            const txt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+            if (!txt || txt.length > 400 || seen.has(txt)) continue;
+            if (errRe.test(txt)) {
+                seen.add(txt);
+                hits.push(txt);
+            }
+        }
+        return hits;
     }
 
     function _isAttachmentElVisible(el) {
@@ -6775,13 +6805,28 @@ if (typeof GM_registerMenuCommand === "function") {
 
         try {
 
-        // Đính kèm tệp ảnh/PDF (nếu PWA gửi kèm)
-        if (Array.isArray(attachments) && attachments.length > 0 && typeof attachFilesToWebAI === "function") {
-            await attachFilesToWebAI(attachments, inputEl);
+        // Riêng ChatGPT: chống lỗi "The message you submitted was too long" bằng cơ chế Hybrid:
+        // Nếu nội dung prompt > 12.000 ký tự, tự động đóng gói phần prompt dài thành tệp đính kèm Markdown.
+        const CHATGPT_MAX_INLINE_PROMPT_CHARS = 12000;
+        const effectiveAttachments = Array.isArray(attachments) ? attachments.slice() : [];
+        let finalPromptToSend = promptToSend;
+        if (currentPlatform === "chatgpt" && cleanPromptText.length > CHATGPT_MAX_INLINE_PROMPT_CHARS && typeof _encodeUtf8ToDataUrl === "function") {
+            console.log(`[ESF AI] Prompt dài ${cleanPromptText.length} ký tự trên ChatGPT -> tự động đóng gói thành tệp đính kèm esf_prompt_context.md`);
+            effectiveAttachments.push({
+                name: "esf_prompt_context.md",
+                mime: "text/markdown",
+                dataUrl: _encodeUtf8ToDataUrl(cleanPromptText, "text/markdown")
+            });
+            finalPromptToSend = "Hãy đọc toàn bộ yêu cầu, hướng dẫn và tài liệu tham chiếu trong tệp đính kèm `esf_prompt_context.md` rồi thực hiện đầy đủ, chính xác tất cả chỉ dẫn trong đó." + markerInstruction;
+        }
+
+        // Đính kèm tệp ảnh/PDF/Markdown (nếu PWA gửi kèm hoặc ChatGPT tự đóng gói prompt dài)
+        if (effectiveAttachments.length > 0 && typeof attachFilesToWebAI === "function") {
+            await attachFilesToWebAI(effectiveAttachments, inputEl);
         }
 
         // Điền nội dung câu lệnh
-        await setInputValue(inputEl, promptToSend);
+        await setInputValue(inputEl, finalPromptToSend);
 
         // Ghi nhận nội dung input sau khi điền để phát hiện khi nào input bị xóa trắng (AI đã nhận lệnh)
         const recordedInputText = (inputEl.value || inputEl.textContent || inputEl.innerText || "").trim();
@@ -6792,7 +6837,7 @@ if (typeof GM_registerMenuCommand === "function") {
 
         // Hàm thử gửi câu lệnh với Adaptive Polling
         async function trySend() {
-            const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
+            const hasAttachments = effectiveAttachments.length > 0;
             const maxPolls = hasAttachments ? 180 : 50; // Khi có tệp đính kèm: chờ tối đa ~25.5s để upload xong
             let sendBtn = null;
             for (let i = 0; i < maxPolls; i++) {
@@ -6861,6 +6906,7 @@ if (typeof GM_registerMenuCommand === "function") {
             }
         }
 
+        const initialChatGptErrCount = (typeof getChatGptErrorBanners === "function") ? getChatGptErrorBanners().length : 0;
         await trySend();
 
         // Gửi ngay nhịp tim xác nhận đã nạp lệnh thành công vào Web AI
@@ -6904,6 +6950,12 @@ if (typeof GM_registerMenuCommand === "function") {
             if (isTaskCancelled) throw new Error("Người dùng đã bấm hủy tác vụ trên trình duyệt.");
             await new Promise(r => setTimeout(r, 500));
             if (isTaskCancelled) throw new Error("Người dùng đã bấm hủy tác vụ trên trình duyệt.");
+            if (currentPlatform === "chatgpt" && typeof getChatGptErrorBanners === "function") {
+                const chatGptErrs = getChatGptErrorBanners();
+                if (chatGptErrs.length > initialChatGptErrCount) {
+                    throw new Error(`ChatGPT báo lỗi: ${chatGptErrs[chatGptErrs.length - 1]}`);
+                }
+            }
             const isGen = adapter.isGenerating();
             const currentCount = adapter.getAssistantMessageCount();
             const currentText = adapter.getLastResponseMarkdown();
@@ -6937,7 +6989,8 @@ if (typeof GM_registerMenuCommand === "function") {
                 const stillHasInput = (inputEl.value || inputEl.textContent || inputEl.innerText || "").trim().length > 0;
                 if (stillHasInput) {
                     console.log("[ESF AI] Input vẫn còn nội dung sau 3s, thử kích hoạt gửi lần 2 (Click Send + Enter)...");
-                    await trySend();
+                    const initialChatGptErrCount = (typeof getChatGptErrorBanners === "function") ? getChatGptErrorBanners().length : 0;
+        await trySend();
                     dispatchEnter(inputEl);
                 }
             }
@@ -6997,12 +7050,18 @@ if (typeof GM_registerMenuCommand === "function") {
             let currentText = adapter.getLastResponseMarkdown();
 
             // 0. Bắt lỗi nhanh nếu phát hiện banner/thông báo lỗi trên DOM (Fail-Fast)
+            if (currentPlatform === "chatgpt" && typeof getChatGptErrorBanners === "function") {
+                const chatGptErrs = getChatGptErrorBanners();
+                if (chatGptErrs.length > initialChatGptErrCount) {
+                    throw new Error(`ChatGPT báo lỗi: ${chatGptErrs[chatGptErrs.length - 1]}`);
+                }
+            }
             const domErrorEl = document.querySelector(
                 ".text-red-500, [class*='error-message'], .ds-error, [data-testid*='error']"
             );
             if (domErrorEl && domErrorEl.offsetParent !== null) {
                 const errText = (domErrorEl.innerText || domErrorEl.textContent || "").trim();
-                if (/server\s*is\s*busy|quá\s*tải|something\s*went\s*wrong|capacity|usage\s*limit|try\s*again/i.test(errText)) {
+                if (/server\s*is\s*busy|quá\s*tải|something\s*went\s*wrong|capacity|usage\s*limit|try\s*again|message\s+you\s+submitted\s+was\s+too\s+long/i.test(errText)) {
                     console.warn(`[ESF AI] Phát hiện thông báo lỗi trên ${currentPlatform}: ${errText}`);
                     throw new Error(`Web AI báo lỗi: ${errText.substring(0, 120)}`);
                 }
