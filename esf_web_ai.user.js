@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ESF AI - Universal Web AI Bridge
 // @namespace    https://github.com/phamxtien/esf
-// @version      1.9.31
+// @version      1.9.32
 // @description  Cầu nối truyền nhận câu lệnh 2 chiều giữa LibreOffice ESF AI / Mobile PWA và các trang Web AI - Hỗ trợ chụp nội dung tab trình duyệt (Alt+S), Multi-Agent Flow & HTML to Markdown Engine
 // @author       Pham Xuan Tien
 // @updateURL    https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js
@@ -33,7 +33,7 @@
     // Ngăn chặn chạy trong iframe
     if (window.top !== window.self) return;
 
-    const SCRIPT_VERSION = "1.9.31";
+    const SCRIPT_VERSION = "1.9.32";
     const USERSCRIPT_REMOTE_URL = "https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js";
     const BRIDGE_URL = "http://127.0.0.1:18888";
     const isMobileBrowser = /Android|iPhone|iPad|iPod|Mobile/i.test((typeof navigator !== "undefined" && navigator.userAgent) || "");
@@ -1139,6 +1139,119 @@
         targetEl.dispatchEvent(new KeyboardEvent("keyup", evOpts));
     }
 
+    function _isAttachmentElVisible(el) {
+        if (!el || !el.isConnected) return false;
+        const st = window.getComputedStyle(el);
+        if (!st || st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity) === 0) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+    }
+
+    function _dataUrlToFile(att) {
+        const dataUrl = String((att && att.dataUrl) || "");
+        const commaIdx = dataUrl.indexOf(",");
+        if (!dataUrl.startsWith("data:") || commaIdx === -1) {
+            throw new Error(`Dữ liệu đính kèm không hợp lệ (${(att && att.name) || "file"}).`);
+        }
+        const header = dataUrl.slice(5, commaIdx);
+        const body = dataUrl.slice(commaIdx + 1);
+        const isBase64 = /;base64/i.test(header);
+        const headerMime = header.split(";")[0].trim();
+        const mime = (att && att.mime) || headerMime || "application/octet-stream";
+
+        let bytes;
+        if (isBase64) {
+            const binStr = atob(body.replace(/\s+/g, ""));
+            bytes = new Uint8Array(binStr.length);
+            for (let i = 0; i < binStr.length; i++) {
+                bytes[i] = binStr.charCodeAt(i);
+            }
+        } else {
+            bytes = new TextEncoder().encode(decodeURIComponent(body));
+        }
+        return new File([bytes], (att && att.name) || "attachment", { type: mime });
+    }
+
+    function _buildFileTransfer(files) {
+        const dt = new DataTransfer();
+        for (const f of files) dt.items.add(f);
+        return dt;
+    }
+
+    function _getAttachmentComposerScope(inputEl) {
+        if (!inputEl) return document.body;
+        return inputEl.closest("form") ||
+            inputEl.closest('[data-testid*="composer"], fieldset, rich-textarea') ||
+            document.body;
+    }
+
+    function _getAttachmentSnapshot(scope, inputEl, fileNames) {
+        if (!scope) return { removeBtns: 0, previewImgs: 0, progressEls: 0, fileNameHits: 0 };
+        const isOutsideInput = (el) => !inputEl || (el !== inputEl && !inputEl.contains(el));
+
+        const removeBtns = Array.from(scope.querySelectorAll(
+            'button[aria-label*="Remove" i], button[aria-label*="Delete" i], button[aria-label*="Xóa" i], button[aria-label*="Gỡ" i], [data-testid*="remove"], [data-testid*="attachment"], [data-testid*="file-tile"]'
+        )).filter(isOutsideInput).length;
+
+        const previewImgs = Array.from(scope.querySelectorAll(
+            'img[src^="blob:"], img[src^="data:"], img[src*="oaiusercontent.com"], img[alt*="Uploaded" i], img[alt*="attachment" i], [style*="blob:"], [style*="oaiusercontent.com"]'
+        )).filter(isOutsideInput).length;
+
+        const progressEls = Array.from(scope.querySelectorAll(
+            '[role="progressbar"], [aria-busy="true"], [data-testid*="upload"], .animate-spin'
+        )).filter((el) => isOutsideInput(el) && _isAttachmentElVisible(el)).length;
+
+        let scopeText = "";
+        try {
+            const clone = scope.cloneNode(true);
+            if (inputEl) {
+                clone.querySelectorAll('#prompt-textarea, [contenteditable="true"], textarea').forEach((n) => n.remove());
+            }
+            scopeText = (clone.textContent || "").toLowerCase();
+        } catch (_) {}
+
+        let fileNameHits = 0;
+        for (const rawName of fileNames) {
+            const lower = String(rawName || "").trim().toLowerCase();
+            if (!lower) continue;
+            const dotIdx = lower.lastIndexOf(".");
+            const stem = dotIdx > 2 ? lower.slice(0, dotIdx) : lower;
+            if (scopeText.includes(lower) || (stem.length >= 3 && scopeText.includes(stem))) {
+                fileNameHits++;
+            }
+        }
+        return { removeBtns, previewImgs, progressEls, fileNameHits };
+    }
+
+    function _isAttachmentDetected(beforeSnap, afterSnap) {
+        return (
+            afterSnap.removeBtns > beforeSnap.removeBtns ||
+            afterSnap.previewImgs > beforeSnap.previewImgs ||
+            afterSnap.progressEls > beforeSnap.progressEls ||
+            afterSnap.fileNameHits > beforeSnap.fileNameHits
+        );
+    }
+
+    function hasPendingUploadInComposer(inputEl) {
+        const scope = _getAttachmentComposerScope(inputEl);
+        if (!scope || scope === document.body) return false;
+        const isOutsideInput = (el) => !inputEl || (el !== inputEl && !inputEl.contains(el));
+        const spinners = Array.from(scope.querySelectorAll(
+            '[role="progressbar"], [aria-busy="true"], [data-testid*="upload-progress"], .animate-spin'
+        )).filter((el) => isOutsideInput(el) && _isAttachmentElVisible(el));
+        return spinners.length > 0;
+    }
+
+    function _dispatchDropSequence(targetEl, files) {
+        if (!targetEl) return false;
+        const dt = _buildFileTransfer(files);
+        const evInit = { dataTransfer: dt, bubbles: true, cancelable: true };
+        targetEl.dispatchEvent(new DragEvent("dragenter", evInit));
+        targetEl.dispatchEvent(new DragEvent("dragover", evInit));
+        targetEl.dispatchEvent(new DragEvent("drop", evInit));
+        return true;
+    }
+
     // Đính kèm tệp ảnh/PDF trực tiếp vào Web AI (hỗ trợ luồng PWA / Mobile Edge)
     async function attachFilesToWebAI(attachments, inputEl) {
         if (!Array.isArray(attachments) || !attachments.length) return;
@@ -1146,60 +1259,135 @@
             updateBadge(`Đang đính kèm ${attachments.length} tệp...`, "#3b82f6");
         }
 
-        const dt = new DataTransfer();
+        const files = [];
+        const fileNames = [];
         for (const att of attachments) {
             if (!att || !att.dataUrl) continue;
             try {
-                const res = await fetch(att.dataUrl);
-                const blob = await res.blob();
-                const file = new File([blob], att.name || "attachment", { type: att.mime || blob.type || "application/octet-stream" });
-                dt.items.add(file);
-            } catch (_) {}
+                const file = _dataUrlToFile(att);
+                files.push(file);
+                fileNames.push(file.name || att.name || "");
+            } catch (err) {
+                console.warn("[ESF AI] Lỗi giải mã tệp đính kèm:", err);
+            }
         }
-        if (!dt.files.length) return;
+        if (!files.length) {
+            throw new Error(`Không thể giải mã dữ liệu tệp đính kèm để gửi sang ${currentPlatform}.`);
+        }
 
-        let uploaded = false;
+        const scope = _getAttachmentComposerScope(inputEl);
+        const beforeSnap = _getAttachmentSnapshot(scope, inputEl, fileNames);
+        const waitDetected = async (timeoutMs) => {
+            const deadline = Date.now() + timeoutMs;
+            while (Date.now() < deadline) {
+                if (_isAttachmentDetected(beforeSnap, _getAttachmentSnapshot(scope, inputEl, fileNames))) {
+                    return true;
+                }
+                await new Promise((r) => setTimeout(r, 120));
+            }
+            return _isAttachmentDetected(beforeSnap, _getAttachmentSnapshot(scope, inputEl, fileNames));
+        };
+
         const hasNonImage = attachments.some((a) => !String(a.mime || "").startsWith("image/"));
-        const form = inputEl ? inputEl.closest('form, fieldset, rich-textarea, [data-testid*="composer"]') : null;
-        const formInputs = Array.from((form || document).querySelectorAll('input[type="file"]'));
-        const allInputs = formInputs.length ? formInputs : Array.from(document.querySelectorAll('input[type="file"]'));
-
         const isImageOnlyInput = (inp) => {
             const acc = (inp.getAttribute("accept") || "").trim().toLowerCase();
             return Boolean(acc) && acc.split(",").every((part) => part.trim().startsWith("image/"));
         };
+        const collectFileInputs = () => {
+            const scopeInputs = scope && scope !== document.body
+                ? Array.from(scope.querySelectorAll('input[type="file"]'))
+                : [];
+            const docInputs = Array.from(document.querySelectorAll('input[type="file"]'));
+            const merged = Array.from(new Set([...scopeInputs, ...docInputs]));
+            return merged
+                .filter((inp) => !(hasNonImage && isImageOnlyInput(inp)))
+                .sort((a, b) => {
+                    const aInScope = scope && scope.contains(a) ? 1 : 0;
+                    const bInScope = scope && scope.contains(b) ? 1 : 0;
+                    if (bInScope !== aInScope) return bInScope - aInScope;
+                    return Number(b.hasAttribute("multiple")) - Number(a.hasAttribute("multiple"));
+                });
+        };
 
-        const orderedInputs = allInputs
-            .filter((inp) => !(hasNonImage && isImageOnlyInput(inp)))
-            .sort((a, b) => Number(b.hasAttribute("multiple")) - Number(a.hasAttribute("multiple")));
+        const tryFileInputs = async (verifyDom) => {
+            const orderedInputs = collectFileInputs();
+            const fallbackSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "files")?.set;
+            for (const fInput of orderedInputs) {
+                try {
+                    try { fInput.value = ""; } catch (_) {}
+                    const winProto = (fInput.ownerDocument && fInput.ownerDocument.defaultView && fInput.ownerDocument.defaultView.HTMLInputElement)
+                        ? fInput.ownerDocument.defaultView.HTMLInputElement.prototype
+                        : HTMLInputElement.prototype;
+                    const setter = Object.getOwnPropertyDescriptor(winProto, "files")?.set || fallbackSetter;
+                    const dt = _buildFileTransfer(files);
+                    if (setter) setter.call(fInput, dt.files);
+                    else fInput.files = dt.files;
+                    fInput.dispatchEvent(new Event("input", { bubbles: true }));
+                    fInput.dispatchEvent(new Event("change", { bubbles: true }));
+                    if (!verifyDom) return true;
+                    if (await waitDetected(1000)) return true;
+                } catch (_) {}
+            }
+            return false;
+        };
 
-        const filesSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "files")?.set;
-        for (const fInput of orderedInputs) {
-            try {
-                if (filesSetter) filesSetter.call(fInput, dt.files);
-                else fInput.files = dt.files;
-                fInput.dispatchEvent(new Event("input", { bubbles: true }));
-                fInput.dispatchEvent(new Event("change", { bubbles: true }));
-                uploaded = true;
-                break;
-            } catch (_) {}
-        }
-
-        if (!uploaded && inputEl) {
+        const tryPaste = async (verifyDom) => {
+            if (!inputEl) return false;
             try {
                 inputEl.focus();
-                uploaded = inputEl.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+                const dt = _buildFileTransfer(files);
+                const ok = inputEl.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+                if (!verifyDom) return Boolean(ok);
+                if (await waitDetected(1000)) return true;
             } catch (_) {}
-        }
+            return false;
+        };
 
-        if (!uploaded && inputEl) {
+        const tryDrop = async (target, verifyDom) => {
+            if (!target) return false;
             try {
-                inputEl.dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
-                uploaded = true;
+                _dispatchDropSequence(target, files);
+                if (!verifyDom) return true;
+                if (await waitDetected(1200)) return true;
             } catch (_) {}
+            return false;
+        };
+
+        let attached = false;
+        if (currentPlatform === "chatgpt") {
+            attached = await tryDrop(scope, true);
+            if (!attached) attached = await tryFileInputs(true);
+            if (!attached) attached = await tryPaste(true);
+            if (!attached && inputEl && inputEl !== scope) attached = await tryDrop(inputEl, true);
+            if (!attached) {
+                const mainEl = document.querySelector("main");
+                if (mainEl && mainEl !== scope) attached = await tryDrop(mainEl, true);
+            }
+            if (!attached) {
+                throw new Error(`Không thể đính kèm tệp (${fileNames.join(", ")}) lên ChatGPT. Hãy kiểm tra lại tab ChatGPT (đăng nhập / giới hạn tải tệp) rồi thử lại.`);
+            }
+        } else {
+            attached = await tryFileInputs(false);
+            if (!attached) attached = await tryPaste(false);
+            if (!attached) attached = await tryDrop(scope || inputEl, false);
         }
 
-        await new Promise((r) => setTimeout(r, attachments.length > 1 ? 2400 : 1800));
+        if (typeof updateBadge === "function") {
+            updateBadge(`Đang tải ${files.length} tệp lên ${currentPlatform}...`, "#3b82f6");
+        }
+        await new Promise((r) => setTimeout(r, 700));
+        const uploadDeadline = Date.now() + 25000;
+        let clearStreak = 0;
+        while (Date.now() < uploadDeadline) {
+            if (!hasPendingUploadInComposer(inputEl)) {
+                clearStreak++;
+                if (clearStreak >= 3) break;
+            } else {
+                clearStreak = 0;
+            }
+            await new Promise((r) => setTimeout(r, 250));
+        }
+        await new Promise((r) => setTimeout(r, attachments.length > 1 ? 800 : 400));
     }
 
 // =========================================================================
@@ -6604,19 +6792,21 @@ if (typeof GM_registerMenuCommand === "function") {
 
         // Hàm thử gửi câu lệnh với Adaptive Polling
         async function trySend() {
+            const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
+            const maxPolls = hasAttachments ? 180 : 50; // Khi có tệp đính kèm: chờ tối đa ~25.5s để upload xong
             let sendBtn = null;
-            // Thăm dò thích ứng: 15 lần đầu nhịp 50ms (0.75s), 35 lần sau nhịp 150ms (5.25s) -> Tổng tối đa 6.0s
-            for (let i = 0; i < 50; i++) {
+            for (let i = 0; i < maxPolls; i++) {
                 if (isTaskCancelled) throw new Error("Người dùng đã bấm hủy tác vụ trên trình duyệt.");
                 sendBtn = adapter.getSendButton();
-                if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true" && !sendBtn.classList.contains("ds-button--disabled")) {
+                const uploadingNow = hasAttachments && typeof hasPendingUploadInComposer === "function" && hasPendingUploadInComposer(inputEl);
+                if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true" && !sendBtn.classList.contains("ds-button--disabled") && !uploadingNow) {
                     break;
                 }
                 if (i > 0 && i % 10 === 0) {
                     makeRequest("POST", `${BRIDGE_URL}/heartbeat`, {
                         task_id: currentTaskId,
                         status: "preparing",
-                        elapsed: Math.round(i * 0.1),
+                        elapsed: Math.round(i * 0.15),
                         platform: currentPlatform
                     }).catch(() => { });
                 }
@@ -6624,7 +6814,8 @@ if (typeof GM_registerMenuCommand === "function") {
                 await new Promise(r => setTimeout(r, delay));
             }
 
-            const isBtnActive = sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true" && !sendBtn.classList.contains("ds-button--disabled");
+            const uploadingAfterWait = hasAttachments && typeof hasPendingUploadInComposer === "function" && hasPendingUploadInComposer(inputEl);
+            const isBtnActive = sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true" && !sendBtn.classList.contains("ds-button--disabled") && !uploadingAfterWait;
 
             if (isBtnActive) {
                 console.log("[ESF AI] Click nút Send:", sendBtn);
@@ -6645,6 +6836,8 @@ if (typeof GM_registerMenuCommand === "function") {
                     dispatchEnter(inputEl);
                 }
                 return true;
+            } else if (hasAttachments && sendBtn) {
+                throw new Error(`Tệp đính kèm chưa tải xong trên ${currentPlatform} (nút Gửi vẫn bị khóa). Vui lòng kiểm tra tab ${currentPlatform} rồi thử lại.`);
             } else if (sendBtn) {
                 console.log("[ESF AI] Nút Send đang ở trạng thái disabled, cưỡng chế kích hoạt...");
                 try {
