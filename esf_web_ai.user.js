@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ESF AI - Universal Web AI Bridge
 // @namespace    https://github.com/phamxtien/esf
-// @version      1.9.33
+// @version      1.9.34
 // @description  Cầu nối truyền nhận câu lệnh 2 chiều giữa LibreOffice ESF AI / Mobile PWA và các trang Web AI - Hỗ trợ chụp nội dung tab trình duyệt (Alt+S), Multi-Agent Flow & HTML to Markdown Engine
 // @author       Pham Xuan Tien
 // @updateURL    https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js
@@ -33,7 +33,7 @@
     // Ngăn chặn chạy trong iframe
     if (window.top !== window.self) return;
 
-    const SCRIPT_VERSION = "1.9.33";
+    const SCRIPT_VERSION = "1.9.34";
     const USERSCRIPT_REMOTE_URL = "https://raw.githubusercontent.com/phamxtien/esf-client/main/esf_web_ai.user.js";
     const BRIDGE_URL = "http://127.0.0.1:18888";
     const isMobileBrowser = /Android|iPhone|iPad|iPod|Mobile/i.test((typeof navigator !== "undefined" && navigator.userAgent) || "");
@@ -833,6 +833,9 @@
                 editorEl.dispatchEvent(pasteEvt);
             } catch (e) { }
 
+            // Chờ nhịp ngắn để Lexical kịp xử lý sự kiện paste bất đồng bộ trước khi kiểm tra DOM
+            await new Promise(r => setTimeout(r, 80));
+
             let curText = (editorEl.innerText || editorEl.textContent || "").trim();
 
             // 4. Phương pháp 2: Nếu paste chưa nạp đủ nội dung, dùng execCommand insertText theo từng dòng (kích hoạt beforeinput của Lexical)
@@ -882,9 +885,23 @@
             return;
         }
 
-        // 2b. Google Gemini giao diện cũ: Kiến trúc Quill Editor (<div class="ql-editor"><p>line</p>...</div>)
+        // 2b. Google Gemini giao diện cũ: Kiến trúc Quill / ContentEditable (<div class="ql-editor"><p>line</p>...</div>)
         // Lưu ý quan trọng: Tuyệt đối không dùng execCommand("insertParagraph") vì Gemini coi đó là phím Enter và gửi tin ngay lập tức!
-        if (currentPlatform === "gemini" || inputEl.classList.contains("ql-editor") || inputEl.closest("rich-textarea")) {
+        if (currentPlatform === "gemini" || inputEl.classList.contains("ql-editor") || inputEl.closest("rich-textarea, input-area-v2")) {
+            const dispatchGeminiEvents = () => {
+                try {
+                    inputEl.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "" }));
+                } catch (_) {
+                    inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+                }
+                inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+                const parentComp = inputEl.closest("rich-textarea, input-area-v2, form, [data-testid*='composer']");
+                if (parentComp) {
+                    parentComp.dispatchEvent(new Event("input", { bubbles: true }));
+                    parentComp.dispatchEvent(new Event("change", { bubbles: true }));
+                }
+            };
+
             inputEl.focus();
 
             // Xóa sạch nội dung cũ
@@ -918,15 +935,43 @@
             } catch (e) { }
 
             // Kích hoạt các sự kiện để Angular / Quill cập nhật trạng thái nút Gửi
-            inputEl.dispatchEvent(new Event("input", { bubbles: true }));
-            inputEl.dispatchEvent(new Event("change", { bubbles: true }));
-            const parentComp = inputEl.closest("rich-textarea, form, [data-testid*='composer']");
-            if (parentComp) {
-                parentComp.dispatchEvent(new Event("input", { bubbles: true }));
-                parentComp.dispatchEvent(new Event("change", { bubbles: true }));
+            dispatchGeminiEvents();
+
+            // Kiểm tra xác nhận nội dung đã thực sự lưu trong DOM (dự phòng khi Angular/Quill ghi đè)
+            await new Promise(r => setTimeout(r, 100));
+            let curLen = (inputEl.innerText || inputEl.textContent || "").trim().length;
+            const minExpected = Math.min(20, text.trim().length * 0.3);
+            if (curLen < minExpected) {
+                // Fallback 1: Giả lập ClipboardEvent paste
+                try {
+                    inputEl.focus();
+                    document.execCommand("selectAll", false, null);
+                    document.execCommand("delete", false, null);
+                    const dt = new DataTransfer();
+                    dt.setData("text/plain", text);
+                    const htmlPayload = text.split("\n").map(l => `<p>${l.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") || "<br>"}</p>`).join("");
+                    dt.setData("text/html", htmlPayload);
+                    inputEl.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+                } catch (_) { }
+                await new Promise(r => setTimeout(r, 100));
+                curLen = (inputEl.innerText || inputEl.textContent || "").trim().length;
+            }
+            if (curLen < minExpected) {
+                // Fallback 2: execCommand insertText hoặc textContent trực tiếp
+                try {
+                    inputEl.focus();
+                    document.execCommand("selectAll", false, null);
+                    document.execCommand("insertText", false, text);
+                } catch (_) { }
+                await new Promise(r => setTimeout(r, 80));
+                curLen = (inputEl.innerText || inputEl.textContent || "").trim().length;
+                if (curLen < minExpected) {
+                    inputEl.textContent = text;
+                }
+                dispatchGeminiEvents();
             }
 
-            console.log(`[ESF AI] Đã chèn xong toàn bộ ${lines.length} dòng vào Gemini Quill (${(inputEl.innerText || inputEl.textContent || "").length} ký tự).`);
+            console.log(`[ESF AI] Đã chèn xong toàn bộ ${lines.length} dòng vào Gemini (${(inputEl.innerText || inputEl.textContent || "").length} ký tự).`);
             return;
         }
 
@@ -3741,27 +3786,119 @@ if (typeof GM_registerMenuCommand === "function") {
     const Adapters = {
 // --- GOOGLE GEMINI ---
         gemini: {
+            _isEditableEl(el) {
+                if (!el) return false;
+                return Boolean(el.isContentEditable || el.tagName === "TEXTAREA" || el.tagName === "INPUT");
+            },
+            _isStopButtonEl(btn) {
+                if (!btn) return false;
+                if (btn.classList && btn.classList.contains("stop-button")) return true;
+                const meta = [
+                    btn.getAttribute("aria-label"),
+                    btn.getAttribute("title"),
+                    btn.getAttribute("data-testid")
+                ].filter(Boolean).join(" ").toLowerCase();
+                if (/\b(?:stop|cancel|dừng|hủy)\b/i.test(meta)) return true;
+                if (btn.querySelector && btn.querySelector("mat-icon[fonticon='stop'], [data-mat-icon-name='stop']")) return true;
+                return false;
+            },
+            _findDeepEditable(selectors, requireVisible = true) {
+                const checkMatch = (el) => this._isEditableEl(el) && (!requireVisible || isElementVisible(el));
+                for (const sel of selectors) {
+                    try {
+                        const direct = Array.from(document.querySelectorAll(sel)).find(checkMatch);
+                        if (direct) return direct;
+                    } catch (_) {}
+                }
+                // Quét xuyên qua open Shadow DOM nếu Angular Web Component bọc ô nhập
+                const visited = new Set();
+                const scanRoot = (root) => {
+                    if (!root || visited.has(root)) return null;
+                    visited.add(root);
+                    for (const sel of selectors) {
+                        try {
+                            const hit = Array.from(root.querySelectorAll(sel)).find(checkMatch);
+                            if (hit) return hit;
+                        } catch (_) {}
+                    }
+                    const nodes = root.querySelectorAll ? root.querySelectorAll("*") : [];
+                    for (let i = 0; i < nodes.length; i++) {
+                        if (nodes[i].shadowRoot) {
+                            const found = scanRoot(nodes[i].shadowRoot);
+                            if (found) return found;
+                        }
+                    }
+                    return null;
+                };
+                return scanRoot(document);
+            },
             getInputElement() {
-                return document.querySelector("div[data-testid='prompt-input'][contenteditable='true']") ||
-                    document.querySelector("div[data-testid='prompt-input']") ||
-                    document.querySelector("div[contenteditable='true'][role='textbox'][aria-label*='Gemini' i]") ||
-                    document.querySelector("rich-textarea div[contenteditable='true']") ||
-                    document.querySelector("div.ql-editor[contenteditable='true']") ||
-                    document.querySelector("div[contenteditable='true'][role='textbox']") ||
-                    document.querySelector("rich-textarea textarea") ||
-                    document.querySelector("textarea");
+                const selectors = [
+                    "div[data-testid='prompt-input'][contenteditable='true']",
+                    "div[data-testid='prompt-input']",
+                    "div[contenteditable='true'][role='textbox'][aria-label*='Gemini' i]",
+                    "div.ql-editor[contenteditable='true']",
+                    "div.ql-editor[contenteditable='plaintext-only']",
+                    "div.ql-editor",
+                    "rich-textarea div[contenteditable='true']",
+                    "rich-textarea div[contenteditable='plaintext-only']",
+                    "rich-textarea [contenteditable]",
+                    "rich-textarea [role='textbox']",
+                    "input-area-v2 div[contenteditable='true']",
+                    "input-area-v2 div[contenteditable='plaintext-only']",
+                    "input-area-v2 [contenteditable]",
+                    "input-area-v2 [role='textbox']",
+                    ".text-input-field [contenteditable]",
+                    "[role='textbox'][contenteditable]",
+                    "[aria-label*='prompt' i][contenteditable]",
+                    "[aria-label*='Gemini' i][contenteditable]",
+                    "[aria-label*='câu lệnh' i][contenteditable]",
+                    "[aria-label*='Hỏi' i][contenteditable]",
+                    "[data-placeholder][contenteditable]",
+                    "rich-textarea textarea",
+                    "input-area-v2 textarea",
+                    "textarea"
+                ];
+                let hit = this._findDeepEditable(selectors, true);
+                if (hit) return hit;
+
+                // Thử lại bỏ qua check boundingRect (phòng tab nền chưa layout lại kịp)
+                hit = this._findDeepEditable(selectors.slice(0, 14), false);
+                if (hit) return hit;
+
+                // Fallback cuối: vùng contenteditable đang hiển thị ở nửa dưới màn hình
+                const editables = Array.from(document.querySelectorAll("[contenteditable='true'], [contenteditable='plaintext-only'], [contenteditable='']"))
+                    .filter((el) => isElementVisible(el) && el.getBoundingClientRect().width >= 120 && el.getBoundingClientRect().height >= 20);
+                if (editables.length) {
+                    editables.sort((a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top);
+                    return editables[0];
+                }
+                return null;
             },
             getSendButton() {
-                return document.querySelector("button[data-testid='send-button']") ||
-                    document.querySelector("button.send-button") ||
-                    document.querySelector("button[aria-label*='Send message' i]") ||
-                    document.querySelector("button[aria-label*='Send' i]") ||
-                    document.querySelector("button[aria-label*='Gửi' i]") ||
-                    document.querySelector("button:has(mat-icon[fonticon='send'])");
+                const selectors = [
+                    "button[data-testid='send-button']",
+                    "button[aria-label*='Send message' i]",
+                    "button[aria-label*='Send' i]",
+                    "button[aria-label*='Gửi' i]",
+                    "button[aria-label*='Submit' i]",
+                    "button:has(mat-icon[fonticon='send'])",
+                    "button[data-testid*='send']",
+                    "button.send-button"
+                ];
+                for (const sel of selectors) {
+                    try {
+                        const hit = Array.from(document.querySelectorAll(sel)).find((el) => isElementVisible(el) && !this._isStopButtonEl(el));
+                        if (hit) return hit;
+                    } catch (_) {}
+                }
+                const sendIcon = document.querySelector("mat-icon[fonticon='send'], [data-mat-icon-name='send']");
+                const btn = sendIcon ? sendIcon.closest("button, [role='button']") : null;
+                return (btn && !this._isStopButtonEl(btn)) ? btn : null;
             },
             isGenerating() {
                 const stopCandidates = document.querySelectorAll(
-                    "button[data-testid*='stop' i], button.stop-button, button[aria-label*='Stop' i], button[aria-label*='Dừng' i], button[aria-label*='Cancel' i]"
+                    "button[data-testid*='stop' i], button.stop-button, button[aria-label*='Stop' i], button[aria-label*='Dừng' i], button[aria-label*='Cancel' i], button.send-button:has(mat-icon[fonticon='stop']), mat-icon[fonticon='stop'], [data-mat-icon-name='stop']"
                 );
                 for (const btn of stopCandidates) {
                     if (isElementVisible(btn)) return true;
@@ -7654,7 +7791,12 @@ if (typeof GM_registerMenuCommand === "function") {
                     }
 
                     try {
-                        const resultData = await executePrompt(task.prompt, task.task_id, Boolean(task.stream));
+                        const resultData = await executePrompt(
+                            task.prompt,
+                            task.task_id,
+                            Boolean(task.stream),
+                            Array.isArray(task.attachments) ? task.attachments : []
+                        );
                         await makeRequest("POST", `${BRIDGE_URL}/result`, {
                             task_id: task.task_id,
                             status: "done",
