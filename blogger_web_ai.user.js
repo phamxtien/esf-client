@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Blogger AI Writer - Universal Web AI Bridge
 // @namespace    https://efficientsmartflow.blogspot.com/
-// @version      1.0.13
+// @version      1.0.14
 // @description  Kết nối trực tiếp màn hình soạn bài Blogger với Web AI (ChatGPT, Claude, Gemini, DeepSeek, Grok, Qwen, Copilot) đang mở trên Google Chrome qua Tampermonkey.
 // @author       Pham Xuan Tien
 // @updateURL    https://raw.githubusercontent.com/phamxtien/esf-client/main/blogger_web_ai.user.js
@@ -36,12 +36,13 @@
 
     if (window.top !== window.self) return;
 
-    const SCRIPT_VERSION = '1.0.13';
+    const SCRIPT_VERSION = '1.0.14';
     const USERSCRIPT_REMOTE_URL = 'https://raw.githubusercontent.com/phamxtien/esf-client/main/blogger_web_ai.user.js';
     const HB_PREFIX = 'bwai_hb_';
     const TASK_KEY = 'bwai_task';
     const RESULT_KEY = 'bwai_result';
     const DRAFT_UI_KEY = 'bwai_ui_state';
+    const PROMPT_TEMPLATES_KEY = 'bwai_prompt_templates';
     const HB_TTL_MS = 25000;
 
     const PLATFORMS = [
@@ -2815,6 +2816,249 @@
         return { ok: true, mode: 'Compose View' };
     }
 
+    // --- ĐỌC NỘI DUNG BÀI ĐANG SOẠN THẢO TRÊN BLOGGER LÀM CONTEXT ---
+    function getSettingControlValue(el) {
+        if (!el) return '';
+        const raw = (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')
+            ? (el.value || '')
+            : (el.textContent || '');
+        return String(raw).replace(/\s+/g, ' ').trim();
+    }
+
+    function stripHeavyBase64Images(rawHtml) {
+        let strippedCount = 0;
+        const html = String(rawHtml || '').replace(
+            /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{200,}/gi,
+            () => {
+                strippedCount += 1;
+                return '[base64-image-omitted]';
+            }
+        );
+        return { html, strippedCount };
+    }
+
+    function readCurrentBloggerPost(format = 'html') {
+        const mode = format === 'text' ? 'text' : 'html';
+        const title = getCurrentBloggerTitle();
+        const labels = getSettingControlValue(findLabelsInput());
+        const description = getSettingControlValue(findSearchDescriptionInput());
+        const target = findBloggerBodyTarget();
+
+        let rawHtml = '';
+        let plainText = '';
+        let sourceMode = '';
+
+        if (target) {
+            if (target.mode === 'codemirror') {
+                rawHtml = target.cm.getValue() || '';
+                sourceMode = 'HTML View';
+            } else if (target.mode === 'codemirror-textarea') {
+                const prevSibling = target.cmEl && target.cmEl.previousElementSibling;
+                if (prevSibling && prevSibling.tagName === 'TEXTAREA' && (prevSibling.value || '').trim()) {
+                    rawHtml = prevSibling.value;
+                } else if (target.cmEl) {
+                    const lineEls = Array.from(target.cmEl.querySelectorAll('.CodeMirror-line'));
+                    rawHtml = lineEls.map((ln) => (ln.textContent || '').replace(/\u200b/g, '')).join('\n');
+                }
+                sourceMode = 'HTML View';
+            } else if (target.mode === 'cm6') {
+                rawHtml = target.el.innerText || '';
+                sourceMode = 'HTML View';
+            } else if (target.mode === 'textarea') {
+                rawHtml = target.el.value || '';
+                sourceMode = 'HTML View';
+            } else if (target.mode === 'iframe' || target.mode === 'contenteditable') {
+                rawHtml = target.el.innerHTML || '';
+                plainText = extractReadableDomText(target.el);
+                sourceMode = 'Compose View';
+            }
+        }
+
+        if (isBlankHtmlPlaceholder(rawHtml)) {
+            rawHtml = '';
+            plainText = '';
+        }
+
+        let bodyContent = '';
+        let strippedBase64Count = 0;
+
+        if (mode === 'text') {
+            if (!plainText && rawHtml) {
+                const parsed = parseHtmlSafely(rawHtml);
+                plainText = (parsed && parsed.body)
+                    ? extractReadableDomText(parsed.body)
+                    : rawHtml.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+            }
+            bodyContent = String(plainText || '').trim();
+        } else {
+            const cleaned = stripHeavyBase64Images(rawHtml);
+            strippedBase64Count = cleaned.strippedCount;
+            bodyContent = String(cleaned.html || '').trim();
+        }
+
+        let truncated = false;
+        if (bodyContent.length > MAX_TEXT_CTX_CHARS) {
+            bodyContent = bodyContent.slice(0, MAX_TEXT_CTX_CHARS) +
+                `\n\n[... Nội dung bài viết quá dài nên đã tự động cắt bớt ở ${MAX_TEXT_CTX_CHARS.toLocaleString()} ký tự ...]`;
+            truncated = true;
+        }
+
+        const hasAny = Boolean(title || labels || description || bodyContent);
+        let formattedBlock = '';
+        if (hasAny) {
+            const modeLabel = mode === 'html' ? 'HTML' : 'Văn bản thuần';
+            const headerLines = [`--- BÀI VIẾT HIỆN TẠI ĐANG SOẠN THẢO TRÊN BLOGGER (${modeLabel}) ---`];
+            if (title) headerLines.push(`Tiêu đề hiện tại: ${title}`);
+            if (labels) headerLines.push(`Nhãn hiện tại: ${labels}`);
+            if (description) headerLines.push(`Mô tả tìm kiếm hiện tại: ${description}`);
+            const sections = [headerLines.join('\n')];
+            if (bodyContent) {
+                sections.push(`Nội dung hiện tại:\n${bodyContent}`);
+            }
+            formattedBlock = sections.join('\n\n');
+        }
+
+        const textForWords = plainText || (rawHtml ? rawHtml.replace(/<[^>]*>/g, ' ') : '');
+        const wordCount = textForWords.trim()
+            ? textForWords.trim().split(/\s+/).filter(Boolean).length
+            : 0;
+
+        return {
+            ok: Boolean(target || title),
+            hasContent: Boolean(formattedBlock),
+            title,
+            labels,
+            description,
+            body: bodyContent,
+            formattedBlock,
+            charCount: formattedBlock.length,
+            bodyCharCount: bodyContent.length,
+            wordCount,
+            sourceMode,
+            format: mode,
+            strippedBase64Count,
+            truncated
+        };
+    }
+
+    // --- QUẢN LÝ PROMPT TEMPLATES (CHỈ LƯU NỘI DUNG Ô PROMPT + EXPORT/IMPORT JSON) ---
+    function makePromptTemplateId() {
+        return 'tpl_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+    }
+
+    function normalizePromptTemplate(item) {
+        if (!item || typeof item !== 'object') return null;
+        const name = String(item.name || '').replace(/\s+/g, ' ').trim();
+        const prompt = String(item.prompt || '').trim();
+        if (!name || !prompt) return null;
+        const id = String(item.id || '').trim() || makePromptTemplateId();
+        const updatedAt = Number(item.updatedAt) || Date.now();
+        return { id, name, prompt, updatedAt };
+    }
+
+    function loadPromptTemplates() {
+        try {
+            const raw = GM_getValue(PROMPT_TEMPLATES_KEY, []);
+            if (!Array.isArray(raw)) return [];
+            return raw.map(normalizePromptTemplate).filter(Boolean);
+        } catch (_) {
+            return [];
+        }
+    }
+
+    function savePromptTemplates(list) {
+        const clean = (Array.isArray(list) ? list : [])
+            .map(normalizePromptTemplate)
+            .filter(Boolean);
+        GM_setValue(PROMPT_TEMPLATES_KEY, clean);
+        return clean;
+    }
+
+    function exportPromptTemplatesJson(list) {
+        const clean = (Array.isArray(list) ? list : [])
+            .map(normalizePromptTemplate)
+            .filter(Boolean);
+        const now = new Date();
+        const pad = (n) => String(n).padStart(2, '0');
+        const dateTag = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`;
+        const payload = {
+            app: 'Blogger AI Writer',
+            type: 'prompt_templates',
+            version: 1,
+            exportedAt: now.toISOString(),
+            templates: clean
+        };
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `blogger-ai-prompt-templates-${dateTag}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        return clean.length;
+    }
+
+    function parseImportedTemplatesJson(rawText) {
+        let parsed;
+        try {
+            parsed = JSON.parse(String(rawText || ''));
+        } catch (_) {
+            throw new Error('File JSON không đúng cú pháp.');
+        }
+
+        let items = null;
+        if (Array.isArray(parsed)) {
+            items = parsed;
+        } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.templates)) {
+            items = parsed.templates;
+        }
+        if (!items) {
+            throw new Error('Cấu trúc JSON không hợp lệ (cần mảng templates gồm name và prompt).');
+        }
+
+        const valid = items.map(normalizePromptTemplate).filter(Boolean);
+        if (!valid.length) {
+            throw new Error('Không tìm thấy mẫu Prompt hợp lệ nào trong file JSON.');
+        }
+        return valid;
+    }
+
+    function mergeImportedTemplates(existingList, incomingList) {
+        const next = existingList.map((t) => ({ ...t }));
+        let added = 0;
+        let updated = 0;
+
+        for (const inc of incomingList) {
+            const normName = inc.name.toLowerCase();
+            let idx = next.findIndex((t) => t.id === inc.id);
+            if (idx === -1) {
+                idx = next.findIndex((t) => t.name.toLowerCase() === normName);
+            }
+            if (idx !== -1) {
+                next[idx] = {
+                    ...next[idx],
+                    name: inc.name,
+                    prompt: inc.prompt,
+                    updatedAt: Date.now()
+                };
+                updated += 1;
+            } else {
+                const uniqueId = next.some((t) => t.id === inc.id) ? makePromptTemplateId() : inc.id;
+                next.push({
+                    id: uniqueId,
+                    name: inc.name,
+                    prompt: inc.prompt,
+                    updatedAt: inc.updatedAt || Date.now()
+                });
+                added += 1;
+            }
+        }
+
+        return { templates: next, added, updated };
+    }
+
     function parseStructuredResponse(rawText, rawHtml) {
         let title = '';
         let labels = '';
@@ -2973,6 +3217,10 @@
         if (hostEl) {
             hostEl.style.display = 'block';
             refreshOnlineSelect();
+            if (uiEls.refreshPostContextStatus && uiEls.chkAttachPost && uiEls.chkAttachPost.checked &&
+                uiEls.panel && !uiEls.panel.classList.contains('hidden')) {
+                uiEls.refreshPostContextStatus(true);
+            }
             return;
         }
 
@@ -3084,6 +3332,65 @@
                 font-size: 14px; line-height: 1; padding: 0 2px; font-weight: 700;
             }
             .file-chip-del:hover { color: #dc2626; }
+            .fld-actions { display: inline-flex; align-items: center; gap: 4px; }
+            .mini-btn {
+                background: #f1f5f9; color: #1e293b; border: 1px solid #cbd5e1; border-radius: 7px;
+                padding: 2px 7px; font-size: 11px; font-weight: 600; cursor: pointer; line-height: 1.45;
+            }
+            .mini-btn:hover { background: #e2e8f0; }
+            .mini-btn.primary { background: #0b5fff; color: #fff; border-color: #0b5fff; }
+            .mini-btn.primary:hover { background: #0744bd; }
+            .mini-btn.danger { background: #fee2e2; color: #b91c1c; border-color: #fecaca; }
+            .mini-btn.danger:hover { background: #fecaca; }
+            .tpl-bar { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+            .tpl-bar select { flex: 1; padding: 6px 8px; font-size: 12px; }
+            .tpl-box {
+                background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 10px;
+                padding: 8px; margin-bottom: 6px; display: none; flex-direction: column; gap: 7px;
+            }
+            .tpl-box.show { display: flex; }
+            .tpl-box-hd {
+                display: flex; align-items: center; justify-content: space-between; gap: 6px;
+                font-size: 11.5px; font-weight: 700; color: #1e293b;
+            }
+            .tpl-list {
+                max-height: 210px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px;
+            }
+            .tpl-item {
+                background: #fff; border: 1px solid #e2e8f0; border-radius: 8px;
+                padding: 7px 8px; display: flex; flex-direction: column; gap: 4px;
+            }
+            .tpl-item-top {
+                display: flex; align-items: center; justify-content: space-between; gap: 6px;
+            }
+            .tpl-item-name {
+                font-size: 12px; font-weight: 700; color: #0f172a;
+                overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1;
+            }
+            .tpl-item-preview {
+                font-size: 11px; color: #64748b; line-height: 1.35;
+                overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+            }
+            .tpl-empty { font-size: 11.5px; color: #64748b; text-align: center; padding: 8px 4px; line-height: 1.4; }
+            .post-ctx-box {
+                margin-top: 6px; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 9px;
+                background: #f8fafc; display: flex; flex-direction: column; gap: 6px;
+            }
+            .post-ctx-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+            .post-ctx-top .chk { flex: 1; font-size: 12px; font-weight: 600; color: #1e293b; margin: 0; }
+            .post-ctx-fmt {
+                width: auto !important; padding: 3px 6px !important; font-size: 11px !important;
+                border-radius: 7px !important; flex-shrink: 0;
+            }
+            .post-ctx-status {
+                display: none; align-items: center; justify-content: space-between; gap: 6px;
+                font-size: 11px; line-height: 1.35; padding: 5px 7px; border-radius: 7px;
+                background: #eff6ff; color: #1e40af; border: 1px solid #dbeafe;
+            }
+            .post-ctx-status.show { display: flex; }
+            .post-ctx-status.ok { background: #f0fdf4; color: #166534; border-color: #bbf7d0; }
+            .post-ctx-status.warn { background: #fffbeb; color: #92400e; border-color: #fde68a; }
+            .post-ctx-status-text { flex: 1; word-break: break-word; }
         `;
         shadow.appendChild(style);
 
@@ -3196,20 +3503,124 @@
         fPreset.appendChild(subRow);
         bd.appendChild(fPreset);
 
-        // 2. Prompt chính
+        // 2. Prompt chính + Prompt Templates
         const fPrompt = document.createElement('div');
         fPrompt.className = 'fld';
         const lPrompt = document.createElement('label');
-        lPrompt.textContent = '2. Yêu cầu / Chủ đề bài viết *';
+        const lPromptTitle = document.createElement('span');
+        lPromptTitle.textContent = '2. Yêu cầu / Chủ đề bài viết *';
+        const lPromptActions = document.createElement('span');
+        lPromptActions.className = 'fld-actions';
+
+        const tplSaveOpenBtn = document.createElement('button');
+        tplSaveOpenBtn.className = 'mini-btn';
+        tplSaveOpenBtn.type = 'button';
+        tplSaveOpenBtn.textContent = '💾 Lưu mẫu';
+        tplSaveOpenBtn.title = 'Lưu nội dung ô Yêu cầu hiện tại thành Prompt template';
+
+        const tplMgrOpenBtn = document.createElement('button');
+        tplMgrOpenBtn.className = 'mini-btn';
+        tplMgrOpenBtn.type = 'button';
+        tplMgrOpenBtn.textContent = '⚙ Mẫu';
+        tplMgrOpenBtn.title = 'Quản lý, xuất và nhập file JSON Prompt template';
+
+        lPromptActions.appendChild(tplSaveOpenBtn);
+        lPromptActions.appendChild(tplMgrOpenBtn);
+        lPrompt.appendChild(lPromptTitle);
+        lPrompt.appendChild(lPromptActions);
+
+        const tplBar = document.createElement('div');
+        tplBar.className = 'tpl-bar';
+        const selTemplate = document.createElement('select');
+        selTemplate.title = 'Chọn Prompt template đã lưu';
+        tplBar.appendChild(selTemplate);
+
+        // Inline box: Lưu mẫu nhanh
+        const tplSaveBox = document.createElement('div');
+        tplSaveBox.className = 'tpl-box';
+        const tplSaveRow = document.createElement('div');
+        tplSaveRow.className = 'row';
+        const tplNameInput = document.createElement('input');
+        tplNameInput.type = 'text';
+        tplNameInput.placeholder = 'Đặt tên Prompt template...';
+        tplNameInput.style.flex = '1';
+        tplNameInput.style.padding = '5px 8px';
+        tplNameInput.style.fontSize = '12px';
+        const tplSaveConfirmBtn = document.createElement('button');
+        tplSaveConfirmBtn.className = 'mini-btn primary';
+        tplSaveConfirmBtn.type = 'button';
+        tplSaveConfirmBtn.textContent = 'Lưu';
+        const tplSaveCancelBtn = document.createElement('button');
+        tplSaveCancelBtn.className = 'mini-btn';
+        tplSaveCancelBtn.type = 'button';
+        tplSaveCancelBtn.textContent = 'Hủy';
+        tplSaveRow.appendChild(tplNameInput);
+        tplSaveRow.appendChild(tplSaveConfirmBtn);
+        tplSaveRow.appendChild(tplSaveCancelBtn);
+        const tplSaveHint = document.createElement('div');
+        tplSaveHint.className = 'hint';
+        tplSaveHint.textContent = 'Chỉ lưu nội dung ô Yêu cầu / Prompt (nhập trùng tên sẽ cập nhật mẫu cũ).';
+        tplSaveBox.appendChild(tplSaveRow);
+        tplSaveBox.appendChild(tplSaveHint);
+
+        // Inline drawer: Quản lý + Export / Import JSON
+        const tplMgrBox = document.createElement('div');
+        tplMgrBox.className = 'tpl-box';
+        const tplMgrHd = document.createElement('div');
+        tplMgrHd.className = 'tpl-box-hd';
+        const tplMgrTitle = document.createElement('span');
+        tplMgrTitle.textContent = 'Quản lý Prompt template';
+        const tplMgrBtns = document.createElement('span');
+        tplMgrBtns.className = 'fld-actions';
+
+        const tplExportBtn = document.createElement('button');
+        tplExportBtn.className = 'mini-btn';
+        tplExportBtn.type = 'button';
+        tplExportBtn.textContent = '⬆ Xuất JSON';
+        tplExportBtn.title = 'Xuất toàn bộ Prompt template ra file .json';
+
+        const tplImportBtn = document.createElement('button');
+        tplImportBtn.className = 'mini-btn';
+        tplImportBtn.type = 'button';
+        tplImportBtn.textContent = '⬇ Nhập JSON';
+        tplImportBtn.title = 'Nhập Prompt template từ file .json (gộp an toàn, không xóa mẫu cũ)';
+
+        const tplImportInput = document.createElement('input');
+        tplImportInput.type = 'file';
+        tplImportInput.accept = '.json,application/json';
+        tplImportInput.style.display = 'none';
+
+        const tplMgrCloseBtn = document.createElement('button');
+        tplMgrCloseBtn.className = 'mini-btn';
+        tplMgrCloseBtn.type = 'button';
+        tplMgrCloseBtn.textContent = '×';
+        tplMgrCloseBtn.title = 'Đóng';
+
+        tplMgrBtns.appendChild(tplExportBtn);
+        tplMgrBtns.appendChild(tplImportBtn);
+        tplMgrBtns.appendChild(tplMgrCloseBtn);
+        tplMgrHd.appendChild(tplMgrTitle);
+        tplMgrHd.appendChild(tplMgrBtns);
+
+        const tplListEl = document.createElement('div');
+        tplListEl.className = 'tpl-list';
+
+        tplMgrBox.appendChild(tplImportInput);
+        tplMgrBox.appendChild(tplMgrHd);
+        tplMgrBox.appendChild(tplListEl);
+
         const taPrompt = document.createElement('textarea');
         taPrompt.rows = 4;
         taPrompt.placeholder = 'Ví dụ: Viết bài chia sẻ kinh nghiệm làm việc hiệu quả... hoặc bài ra mắt dịch vụ mới của công ty...';
         taPrompt.value = savedState.prompt || '';
         fPrompt.appendChild(lPrompt);
+        fPrompt.appendChild(tplBar);
+        fPrompt.appendChild(tplSaveBox);
+        fPrompt.appendChild(tplMgrBox);
         fPrompt.appendChild(taPrompt);
         bd.appendChild(fPrompt);
 
-        // 3. Context tham khảo + Đính kèm file
+        // 3. Context tham khảo + Đính kèm nội dung bài đang mở + Đính kèm file
         const fCtx = document.createElement('div');
         fCtx.className = 'fld';
         const lCtx = document.createElement('label');
@@ -3222,6 +3633,53 @@
         taCtx.rows = 3;
         taCtx.placeholder = 'Dán ghi chú tính năng, số liệu hoặc đính kèm file bên dưới...';
         taCtx.value = savedState.context || '';
+
+        // Hộp đính kèm nội dung bài đang soạn thảo làm Context (Kiểu C)
+        const postCtxBox = document.createElement('div');
+        postCtxBox.className = 'post-ctx-box';
+        const postCtxTop = document.createElement('div');
+        postCtxTop.className = 'post-ctx-top';
+
+        const postCtxLabel = document.createElement('label');
+        postCtxLabel.className = 'chk';
+        const chkAttachPost = document.createElement('input');
+        chkAttachPost.type = 'checkbox';
+        chkAttachPost.checked = Boolean(savedState.attachCurrentPost);
+        const postCtxSpan = document.createElement('span');
+        postCtxSpan.textContent = 'Đính kèm bài đang mở làm Context';
+        postCtxLabel.appendChild(chkAttachPost);
+        postCtxLabel.appendChild(postCtxSpan);
+
+        const selPostCtxFormat = document.createElement('select');
+        selPostCtxFormat.className = 'post-ctx-fmt';
+        selPostCtxFormat.title = 'Định dạng trích xuất nội dung bài hiện tại';
+        const optPostHtml = document.createElement('option');
+        optPostHtml.value = 'html';
+        optPostHtml.textContent = 'Giữ HTML';
+        const optPostText = document.createElement('option');
+        optPostText.value = 'text';
+        optPostText.textContent = 'Text thuần';
+        selPostCtxFormat.appendChild(optPostHtml);
+        selPostCtxFormat.appendChild(optPostText);
+        selPostCtxFormat.value = savedState.currentPostFormat === 'text' ? 'text' : 'html';
+
+        postCtxTop.appendChild(postCtxLabel);
+        postCtxTop.appendChild(selPostCtxFormat);
+
+        const postCtxStatus = document.createElement('div');
+        postCtxStatus.className = 'post-ctx-status';
+        const postCtxStatusText = document.createElement('span');
+        postCtxStatusText.className = 'post-ctx-status-text';
+        const postCtxRefreshBtn = document.createElement('button');
+        postCtxRefreshBtn.className = 'mini-btn';
+        postCtxRefreshBtn.type = 'button';
+        postCtxRefreshBtn.textContent = '↻';
+        postCtxRefreshBtn.title = 'Đọc lại nội dung bài đang mở';
+        postCtxStatus.appendChild(postCtxStatusText);
+        postCtxStatus.appendChild(postCtxRefreshBtn);
+
+        postCtxBox.appendChild(postCtxTop);
+        postCtxBox.appendChild(postCtxStatus);
 
         const attachBar = document.createElement('div');
         attachBar.className = 'attach-bar';
@@ -3262,6 +3720,7 @@
 
         fCtx.appendChild(lCtx);
         fCtx.appendChild(taCtx);
+        fCtx.appendChild(postCtxBox);
         fCtx.appendChild(attachBar);
         bd.appendChild(fCtx);
 
@@ -3369,11 +3828,396 @@
         document.body.appendChild(hostEl);
 
         uiEls = {
-            fab, panel, selPlat, quickLinks, selPreset, selTone, selLang, taPrompt, taCtx,
+            fab, panel, selPlat, quickLinks, selPreset, selTone, selLang, selTemplate, taPrompt, taCtx,
+            chkAttachPost, selPostCtxFormat, postCtxStatus, postCtxStatusText,
             fileInput, attachBar, attachBtn, clearFilesBtn, fileChips, attachHint,
             chkAutoTitle: cTitle.inp, chkAutoPermalink: cPermalink.inp, chkAutoHtmlView: cHtmlView.inp, chkReplace: cReplace.inp,
             writeBtn, cancelBtn, permalinkBtn, statusBox, previewActions, reinsertBtn, copyHtmlBtn
         };
+
+        // --- LOGIC QUẢN LÝ PROMPT TEMPLATES ---
+        let selectedTemplateId = savedState.selectedTemplateId || '';
+        let editingTemplateId = null;
+
+        function renderTemplateSelect() {
+            const templates = loadPromptTemplates();
+            while (selTemplate.firstChild) selTemplate.removeChild(selTemplate.firstChild);
+
+            const placeholderOpt = document.createElement('option');
+            placeholderOpt.value = '';
+            placeholderOpt.textContent = templates.length
+                ? `— Chọn Prompt template (${templates.length}) —`
+                : '— Chưa có Prompt template (bấm Lưu mẫu) —';
+            selTemplate.appendChild(placeholderOpt);
+
+            let hasSelected = false;
+            for (const tpl of templates) {
+                const opt = document.createElement('option');
+                opt.value = tpl.id;
+                opt.textContent = tpl.name;
+                selTemplate.appendChild(opt);
+                if (tpl.id === selectedTemplateId) hasSelected = true;
+            }
+            if (!hasSelected) selectedTemplateId = '';
+            selTemplate.value = selectedTemplateId;
+        }
+
+        function updateSaveConfirmLabel() {
+            const nameVal = (tplNameInput.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            const exists = Boolean(nameVal) && loadPromptTemplates().some((t) => t.name.toLowerCase() === nameVal);
+            tplSaveConfirmBtn.textContent = exists ? 'Cập nhật' : 'Lưu mới';
+        }
+
+        function renderTemplateManager() {
+            const templates = loadPromptTemplates();
+            tplMgrTitle.textContent = `Quản lý Prompt template (${templates.length})`;
+            while (tplListEl.firstChild) tplListEl.removeChild(tplListEl.firstChild);
+
+            if (!templates.length) {
+                const empty = document.createElement('div');
+                empty.className = 'tpl-empty';
+                empty.textContent = 'Chưa có mẫu nào. Nhập nội dung vào ô Yêu cầu rồi bấm "💾 Lưu mẫu", hoặc bấm "⬇ Nhập JSON".';
+                tplListEl.appendChild(empty);
+                return;
+            }
+
+            for (const tpl of templates) {
+                const item = document.createElement('div');
+                item.className = 'tpl-item';
+
+                if (editingTemplateId === tpl.id) {
+                    const editName = document.createElement('input');
+                    editName.type = 'text';
+                    editName.value = tpl.name;
+                    editName.placeholder = 'Tên mẫu...';
+                    editName.style.padding = '5px 8px';
+                    editName.style.fontSize = '12px';
+
+                    const editPrompt = document.createElement('textarea');
+                    editPrompt.rows = 3;
+                    editPrompt.value = tpl.prompt;
+                    editPrompt.style.fontSize = '12px';
+
+                    const editRow = document.createElement('div');
+                    editRow.className = 'fld-actions';
+                    editRow.style.justifyContent = 'flex-end';
+
+                    const saveEditBtn = document.createElement('button');
+                    saveEditBtn.className = 'mini-btn primary';
+                    saveEditBtn.type = 'button';
+                    saveEditBtn.textContent = 'Lưu';
+                    saveEditBtn.addEventListener('click', () => {
+                        const nextName = (editName.value || '').replace(/\s+/g, ' ').trim();
+                        const nextPrompt = (editPrompt.value || '').trim();
+                        if (!nextName || !nextPrompt) {
+                            setStatus('Tên mẫu và nội dung Prompt không được để trống.', 'err');
+                            return;
+                        }
+                        const list = loadPromptTemplates();
+                        const dup = list.find((x) => x.id !== tpl.id && x.name.toLowerCase() === nextName.toLowerCase());
+                        if (dup) {
+                            setStatus(`Đã tồn tại mẫu tên "${dup.name}". Vui lòng chọn tên khác.`, 'err');
+                            return;
+                        }
+                        const updated = list.map((x) => x.id === tpl.id
+                            ? { ...x, name: nextName, prompt: nextPrompt, updatedAt: Date.now() }
+                            : x);
+                        savePromptTemplates(updated);
+                        editingTemplateId = null;
+                        renderTemplateSelect();
+                        renderTemplateManager();
+                        setStatus(`Đã cập nhật mẫu "${nextName}" ✓`, 'ok');
+                    });
+
+                    const cancelEditBtn = document.createElement('button');
+                    cancelEditBtn.className = 'mini-btn';
+                    cancelEditBtn.type = 'button';
+                    cancelEditBtn.textContent = 'Hủy';
+                    cancelEditBtn.addEventListener('click', () => {
+                        editingTemplateId = null;
+                        renderTemplateManager();
+                    });
+
+                    editRow.appendChild(saveEditBtn);
+                    editRow.appendChild(cancelEditBtn);
+                    item.appendChild(editName);
+                    item.appendChild(editPrompt);
+                    item.appendChild(editRow);
+                    tplListEl.appendChild(item);
+                    continue;
+                }
+
+                const top = document.createElement('div');
+                top.className = 'tpl-item-top';
+                const nm = document.createElement('span');
+                nm.className = 'tpl-item-name';
+                nm.textContent = tpl.name;
+                nm.title = tpl.name;
+
+                const acts = document.createElement('span');
+                acts.className = 'fld-actions';
+
+                const useBtn = document.createElement('button');
+                useBtn.className = 'mini-btn primary';
+                useBtn.type = 'button';
+                useBtn.textContent = 'Dùng';
+                useBtn.title = 'Thay nội dung ô Yêu cầu bằng mẫu này';
+                useBtn.addEventListener('click', () => {
+                    taPrompt.value = tpl.prompt;
+                    selectedTemplateId = tpl.id;
+                    selTemplate.value = tpl.id;
+                    tplMgrBox.classList.remove('show');
+                    saveUiState({ selectedTemplateId });
+                    setStatus(`Đã nạp Prompt template "${tpl.name}" ✓`, 'ok');
+                });
+
+                const appendBtn = document.createElement('button');
+                appendBtn.className = 'mini-btn';
+                appendBtn.type = 'button';
+                appendBtn.textContent = '+Nối';
+                appendBtn.title = 'Nối thêm mẫu này vào cuối ô Yêu cầu hiện tại';
+                appendBtn.addEventListener('click', () => {
+                    const cur = (taPrompt.value || '').trim();
+                    taPrompt.value = cur ? (cur + '\n\n' + tpl.prompt) : tpl.prompt;
+                    saveUiState();
+                    setStatus(`Đã nối thêm mẫu "${tpl.name}" vào ô Yêu cầu ✓`, 'ok');
+                });
+
+                const editBtn = document.createElement('button');
+                editBtn.className = 'mini-btn';
+                editBtn.type = 'button';
+                editBtn.textContent = 'Sửa';
+                editBtn.addEventListener('click', () => {
+                    editingTemplateId = tpl.id;
+                    renderTemplateManager();
+                });
+
+                let confirmDelTimer = null;
+                const delBtn = document.createElement('button');
+                delBtn.className = 'mini-btn';
+                delBtn.type = 'button';
+                delBtn.textContent = 'Xóa';
+                delBtn.addEventListener('click', () => {
+                    if (delBtn.dataset.armed === '1') {
+                        if (confirmDelTimer) clearTimeout(confirmDelTimer);
+                        const next = loadPromptTemplates().filter((x) => x.id !== tpl.id);
+                        savePromptTemplates(next);
+                        if (selectedTemplateId === tpl.id) selectedTemplateId = '';
+                        saveUiState({ selectedTemplateId });
+                        renderTemplateSelect();
+                        renderTemplateManager();
+                        setStatus(`Đã xóa Prompt template "${tpl.name}".`, 'ok');
+                        return;
+                    }
+                    delBtn.dataset.armed = '1';
+                    delBtn.textContent = 'Xóa?';
+                    delBtn.classList.add('danger');
+                    confirmDelTimer = setTimeout(() => {
+                        delBtn.dataset.armed = '';
+                        delBtn.textContent = 'Xóa';
+                        delBtn.classList.remove('danger');
+                    }, 3000);
+                });
+
+                acts.appendChild(useBtn);
+                acts.appendChild(appendBtn);
+                acts.appendChild(editBtn);
+                acts.appendChild(delBtn);
+                top.appendChild(nm);
+                top.appendChild(acts);
+
+                const prev = document.createElement('div');
+                prev.className = 'tpl-item-preview';
+                prev.textContent = tpl.prompt.replace(/\s+/g, ' ');
+                prev.title = tpl.prompt;
+
+                item.appendChild(top);
+                item.appendChild(prev);
+                tplListEl.appendChild(item);
+            }
+        }
+
+        function syncTemplatesUi() {
+            renderTemplateSelect();
+            if (tplMgrBox.classList.contains('show')) {
+                renderTemplateManager();
+            }
+        }
+
+        function commitSaveCurrentPromptAsTemplate() {
+            const promptText = (taPrompt.value || '').trim();
+            const nameVal = (tplNameInput.value || '').replace(/\s+/g, ' ').trim();
+            if (!promptText) {
+                setStatus('Ô Yêu cầu / Chủ đề đang trống, chưa có nội dung để lưu mẫu.', 'err');
+                taPrompt.focus();
+                return;
+            }
+            if (!nameVal) {
+                setStatus('Vui lòng nhập tên cho Prompt template.', 'err');
+                tplNameInput.focus();
+                return;
+            }
+
+            const list = loadPromptTemplates();
+            const idx = list.findIndex((t) => t.name.toLowerCase() === nameVal.toLowerCase());
+            let targetId = '';
+            let actionMsg = '';
+            if (idx !== -1) {
+                targetId = list[idx].id;
+                list[idx] = { ...list[idx], name: nameVal, prompt: promptText, updatedAt: Date.now() };
+                actionMsg = `Đã cập nhật Prompt template "${nameVal}" ✓`;
+            } else {
+                targetId = makePromptTemplateId();
+                list.push({ id: targetId, name: nameVal, prompt: promptText, updatedAt: Date.now() });
+                actionMsg = `Đã lưu Prompt template "${nameVal}" ✓`;
+            }
+
+            savePromptTemplates(list);
+            selectedTemplateId = targetId;
+            tplSaveBox.classList.remove('show');
+            saveUiState({ selectedTemplateId });
+            syncTemplatesUi();
+            setStatus(actionMsg, 'ok');
+        }
+
+        selTemplate.addEventListener('change', () => {
+            selectedTemplateId = selTemplate.value || '';
+            saveUiState({ selectedTemplateId });
+            if (!selectedTemplateId) return;
+            const found = loadPromptTemplates().find((t) => t.id === selectedTemplateId);
+            if (found) {
+                taPrompt.value = found.prompt;
+                saveUiState({ selectedTemplateId });
+                setStatus(`Đã nạp Prompt template "${found.name}" ✓`, 'ok');
+            }
+        });
+
+        tplSaveOpenBtn.addEventListener('click', () => {
+            if (tplSaveBox.classList.contains('show')) {
+                tplSaveBox.classList.remove('show');
+                return;
+            }
+            if (!(taPrompt.value || '').trim()) {
+                setStatus('Hãy nhập nội dung vào ô Yêu cầu / Chủ đề trước khi bấm Lưu mẫu.', 'err');
+                taPrompt.focus();
+                return;
+            }
+            tplMgrBox.classList.remove('show');
+            const curTpl = loadPromptTemplates().find((t) => t.id === selectedTemplateId);
+            tplNameInput.value = curTpl ? curTpl.name : '';
+            updateSaveConfirmLabel();
+            tplSaveBox.classList.add('show');
+            tplNameInput.focus();
+            tplNameInput.select();
+        });
+
+        tplNameInput.addEventListener('input', updateSaveConfirmLabel);
+        tplNameInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                commitSaveCurrentPromptAsTemplate();
+            } else if (e.key === 'Escape') {
+                tplSaveBox.classList.remove('show');
+            }
+        });
+        tplSaveConfirmBtn.addEventListener('click', commitSaveCurrentPromptAsTemplate);
+        tplSaveCancelBtn.addEventListener('click', () => tplSaveBox.classList.remove('show'));
+
+        tplMgrOpenBtn.addEventListener('click', () => {
+            const willShow = !tplMgrBox.classList.contains('show');
+            tplSaveBox.classList.remove('show');
+            editingTemplateId = null;
+            tplMgrBox.classList.toggle('show', willShow);
+            if (willShow) renderTemplateManager();
+        });
+        tplMgrCloseBtn.addEventListener('click', () => {
+            editingTemplateId = null;
+            tplMgrBox.classList.remove('show');
+        });
+
+        tplExportBtn.addEventListener('click', () => {
+            const list = loadPromptTemplates();
+            if (!list.length) {
+                setStatus('Chưa có Prompt template nào để xuất file JSON.', 'err');
+                return;
+            }
+            const count = exportPromptTemplatesJson(list);
+            setStatus(`Đã xuất ${count} Prompt template ra file .json ✓`, 'ok');
+        });
+
+        tplImportBtn.addEventListener('click', () => tplImportInput.click());
+        tplImportInput.addEventListener('change', async () => {
+            const file = tplImportInput.files && tplImportInput.files[0];
+            tplImportInput.value = '';
+            if (!file) return;
+            try {
+                const rawText = await file.text();
+                const incoming = parseImportedTemplatesJson(rawText);
+                const { templates: merged, added, updated } = mergeImportedTemplates(loadPromptTemplates(), incoming);
+                savePromptTemplates(merged);
+                editingTemplateId = null;
+                syncTemplatesUi();
+                const parts = [];
+                if (added) parts.push(`thêm ${added} mẫu mới`);
+                if (updated) parts.push(`cập nhật ${updated} mẫu`);
+                setStatus(`Nhập JSON thành công (${parts.join(', ') || 'không có thay đổi'}) ✓`, 'ok');
+            } catch (err) {
+                setStatus('Không thể nhập file JSON: ' + (err && err.message ? err.message : 'Lỗi không xác định'), 'err');
+            }
+        });
+
+        renderTemplateSelect();
+        uiEls.syncTemplatesUi = syncTemplatesUi;
+
+        // --- LOGIC TRẠNG THÁI ĐÍNH KÈM NỘI DUNG BÀI ĐANG MỞ (KIỂU C) ---
+        function formatCharCountShort(len) {
+            if (len >= 1000) return `${(len / 1000).toFixed(1)}k`;
+            return String(len);
+        }
+
+        function refreshPostContextStatus(silent = false) {
+            if (!chkAttachPost.checked) {
+                postCtxStatus.className = 'post-ctx-status';
+                return null;
+            }
+            const snap = readCurrentBloggerPost(selPostCtxFormat.value);
+            if (snap.hasContent) {
+                const metaBits = [];
+                if (snap.sourceMode) metaBits.push(snap.sourceMode);
+                if (snap.title) metaBits.push('có Tiêu đề');
+                if (snap.strippedBase64Count > 0) metaBits.push(`ẩn ${snap.strippedBase64Count} ảnh base64`);
+                if (snap.truncated) metaBits.push('đã cắt bớt');
+                const metaSuffix = metaBits.length ? ` (${metaBits.join(' · ')})` : '';
+                const wordPart = snap.wordCount > 0 ? ` · ~${snap.wordCount.toLocaleString()} từ` : '';
+                postCtxStatusText.textContent = `📄 Đã nhận ~${formatCharCountShort(snap.charCount)} ký tự${wordPart}${metaSuffix}`;
+                postCtxStatus.className = 'post-ctx-status show ok';
+            } else {
+                postCtxStatusText.textContent = '⚠ Chưa thấy nội dung bài viết đang mở (sẽ tự đọc lại khi bấm Write).';
+                postCtxStatus.className = 'post-ctx-status show warn';
+            }
+            if (!silent) {
+                setStatus(
+                    snap.hasContent
+                        ? `Đã cập nhật bài đang mở (${formatCharCountShort(snap.charCount)} ký tự, định dạng ${snap.format === 'html' ? 'HTML' : 'Text thuần'}).`
+                        : 'Bài đang mở hiện chưa có nội dung để đính kèm.',
+                    snap.hasContent ? 'ok' : ''
+                );
+            }
+            return snap;
+        }
+
+        chkAttachPost.addEventListener('change', () => {
+            saveUiState();
+            refreshPostContextStatus(true);
+        });
+        selPostCtxFormat.addEventListener('change', () => {
+            saveUiState();
+            refreshPostContextStatus(true);
+        });
+        postCtxRefreshBtn.addEventListener('click', () => refreshPostContextStatus(false));
+
+        refreshPostContextStatus(true);
+        uiEls.refreshPostContextStatus = refreshPostContextStatus;
 
         let attachedFiles = [];
 
@@ -3470,6 +4314,9 @@
                     lang: selLang.value,
                     prompt: taPrompt.value,
                     context: taCtx.value,
+                    selectedTemplateId,
+                    attachCurrentPost: chkAttachPost.checked,
+                    currentPostFormat: selPostCtxFormat.value,
                     autoTitle: cTitle.inp.checked,
                     autoPermalink: cPermalink.inp.checked,
                     autoHtmlView: cHtmlView.inp.checked,
@@ -3576,6 +4423,7 @@
             const pos = applyHostPosition(rect.left, rect.top);
             saveUiState({ collapsed: false, ...pos });
             refreshOnlineSelect();
+            refreshPostContextStatus(true);
         });
         minBtn.addEventListener('click', () => {
             panel.classList.add('hidden');
@@ -3817,10 +4665,18 @@
         const CHATGPT_MAX_INLINE_TEXT_CHARS = 12000;
         const CHATGPT_MAX_INLINE_PROMPT_CHARS = 15000;
 
+        // Đọc snapshot bài viết đang soạn thảo ngay tại thời điểm bấm Write (nếu bật)
+        let currentPostSnap = null;
+        if (uiEls.chkAttachPost && uiEls.chkAttachPost.checked) {
+            currentPostSnap = uiEls.refreshPostContextStatus
+                ? uiEls.refreshPostContextStatus(true)
+                : readCurrentBloggerPost(uiEls.selPostCtxFormat ? uiEls.selPostCtxFormat.value : 'html');
+        }
+
         if (platform === 'chatgpt') {
             // Riêng ChatGPT (cơ chế Hybrid chống lỗi "The message you submitted was too long"):
             // - Văn bản ngắn (tổng <= 12.000 ký tự): nhúng thẳng vào prompt.
-            // - File văn bản dài (> 12.000 ký tự) hoặc ô Context quá dài: tự động chuyển sang gửi tệp đính kèm thật.
+            // - File văn bản dài (> 12.000 ký tự), bài hiện tại dài hoặc ô Context quá dài: tự động chuyển sang gửi tệp đính kèm thật.
             // - Riêng .odt / .ods dài > 12.000 ký tự: đóng gói phần text trích xuất thành .txt để ChatGPT nhận ổn định.
             let inlineCharsUsed = 0;
             if (rawContextText) {
@@ -3834,6 +4690,24 @@
                 } else {
                     ctxParts.push(rawContextText);
                     inlineCharsUsed += rawContextText.length;
+                }
+            }
+
+            if (currentPostSnap && currentPostSnap.hasContent) {
+                if (inlineCharsUsed + currentPostSnap.formattedBlock.length <= CHATGPT_MAX_INLINE_TEXT_CHARS) {
+                    ctxParts.push(currentPostSnap.formattedBlock);
+                    inlineCharsUsed += currentPostSnap.formattedBlock.length;
+                } else {
+                    const postFileName = currentPostSnap.format === 'html'
+                        ? 'current_blogger_post.html'
+                        : 'current_blogger_post.md';
+                    const postMime = currentPostSnap.format === 'html' ? 'text/html' : 'text/markdown';
+                    binaryAttachments.push({
+                        name: postFileName,
+                        mime: postMime,
+                        dataUrl: encodeUtf8ToDataUrl(currentPostSnap.formattedBlock, postMime)
+                    });
+                    attachedFileNames.push(postFileName);
                 }
             }
 
@@ -3868,8 +4742,11 @@
             }
         } else {
             // Các nền tảng khác (Claude, Gemini, DeepSeek, Grok, Qwen, Copilot):
-            // Nhúng thẳng toàn bộ file văn bản đã trích xuất, chỉ upload file nhị phân (PDF/Ảnh).
+            // Nhúng thẳng toàn bộ văn bản context, bài đang mở và file văn bản đã trích xuất; chỉ upload file nhị phân (PDF/Ảnh).
             if (rawContextText) ctxParts.push(rawContextText);
+            if (currentPostSnap && currentPostSnap.hasContent) {
+                ctxParts.push(currentPostSnap.formattedBlock);
+            }
             for (const f of files) {
                 if (f.kind === 'text' && f.text) {
                     ctxParts.push(`--- NỘI DUNG FILE: ${f.name} ---\n${f.text}`);
@@ -3988,6 +4865,10 @@
                 });
             }
         } catch (_) {}
+    });
+
+    GM_addValueChangeListener(PROMPT_TEMPLATES_KEY, () => {
+        if (uiEls.syncTemplatesUi) uiEls.syncTemplatesUi();
     });
 
     // Theo dõi điều hướng SPA trên Blogger (giữa danh sách bài và màn hình edit)
