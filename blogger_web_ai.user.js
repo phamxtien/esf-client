@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Blogger AI Writer - Universal Web AI Bridge
 // @namespace    https://efficientsmartflow.blogspot.com/
-// @version      1.0.14
-// @description  Kết nối trực tiếp màn hình soạn bài Blogger với Web AI (ChatGPT, Claude, Gemini, DeepSeek, Grok, Qwen, Copilot) đang mở trên Google Chrome qua Tampermonkey.
+// @version      1.0.15
+// @description  Kết nối trực tiếp màn hình soạn bài Blogger với Web AI (ChatGPT, Claude, Gemini, DeepSeek, Grok, Qwen, Copilot, Meta AI) đang mở trên Google Chrome qua Tampermonkey.
 // @author       Pham Xuan Tien
 // @updateURL    https://raw.githubusercontent.com/phamxtien/esf-client/main/blogger_web_ai.user.js
 // @downloadURL  https://raw.githubusercontent.com/phamxtien/esf-client/main/blogger_web_ai.user.js
@@ -16,6 +16,8 @@
 // @match        https://grok.com/*
 // @match        https://chat.qwen.ai/*
 // @match        https://copilot.microsoft.com/*
+// @match        https://www.meta.ai/*
+// @match        https://meta.ai/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
 // @grant        GM_getValue
@@ -36,7 +38,7 @@
 
     if (window.top !== window.self) return;
 
-    const SCRIPT_VERSION = '1.0.14';
+    const SCRIPT_VERSION = '1.0.15';
     const USERSCRIPT_REMOTE_URL = 'https://raw.githubusercontent.com/phamxtien/esf-client/main/blogger_web_ai.user.js';
     const HB_PREFIX = 'bwai_hb_';
     const TASK_KEY = 'bwai_task';
@@ -52,7 +54,8 @@
         { id: 'deepseek', label: 'DeepSeek', url: 'https://chat.deepseek.com/' },
         { id: 'grok', label: 'Grok', url: 'https://grok.com/' },
         { id: 'qwen', label: 'Qwen', url: 'https://chat.qwen.ai/' },
-        { id: 'copilot', label: 'Copilot', url: 'https://copilot.microsoft.com/' }
+        { id: 'copilot', label: 'Copilot', url: 'https://copilot.microsoft.com/' },
+        { id: 'meta', label: 'Meta AI', url: 'https://www.meta.ai/' }
     ];
 
     function detectPlatform() {
@@ -65,6 +68,7 @@
         if (host.includes('grok.com')) return 'grok';
         if (host.includes('qwen.ai')) return 'qwen';
         if (host.includes('copilot.microsoft.com')) return 'copilot';
+        if (host === 'meta.ai' || host.endsWith('.meta.ai')) return 'meta';
         return 'unknown';
     }
 
@@ -1067,6 +1071,131 @@
                     clone.querySelectorAll("button, svg, [role='button']").forEach((n) => n.remove());
                     return clone;
                 }
+            },
+            meta: {
+                getInput() {
+                    const candidates = [
+                        "div[data-lexical-editor='true']",
+                        "[data-testid='composer-input'] div[contenteditable='true']",
+                        "[data-testid='composer-input'][contenteditable='true']",
+                        "div[role='textbox'][contenteditable='true']",
+                        "div[contenteditable='true']",
+                        "[data-testid='composer-input']",
+                        'textarea'
+                    ];
+                    for (const sel of candidates) {
+                        const el = document.querySelector(sel);
+                        if (el) {
+                            if (!el.isContentEditable && el.getAttribute('contenteditable') !== 'true') {
+                                const inner = el.querySelector("div[data-lexical-editor='true'], div[contenteditable='true'], [contenteditable='true']");
+                                if (inner) return inner;
+                            }
+                            return el;
+                        }
+                    }
+                    return null;
+                },
+                getSendButton() {
+                    return document.querySelector("button[data-testid='composer-send-button']") ||
+                        document.querySelector("button[aria-label='Send']") ||
+                        document.querySelector("button[aria-label='Gửi']") ||
+                        document.querySelector("button[aria-label*='Send' i]") ||
+                        document.querySelector("button[aria-label*='Gửi' i]");
+                },
+                _removeThinkingElements(root) {
+                    if (!root) return;
+                    root.querySelectorAll(
+                        "[data-testid*='subagent'], [data-testid*='cot'], [data-testid*='thinking'], [data-testid*='thought'], " +
+                        "[class*='subagent'], [class*='cot'], [class*='thinking'], [class*='thought'], [class*='reasoning']"
+                    ).forEach((n) => {
+                        if (n !== root) n.remove();
+                    });
+
+                    const cotKeywords = /^(?:Composing|Drafting|I'm\s+drafting|I'm\s+setting\s+up|I\s+am\s+drafting|Thinking|Searching|Show\s*thinking|Hide\s*thinking|Hiển\s*thị\s*suy\s*nghĩ|Ẩn\s*suy\s*nghĩ|Đang\s*suy\s*nghĩ)\b/i;
+                    const getRemovableContainer = (target) => {
+                        let curr = target;
+                        let candidate = target;
+                        while (curr && curr !== root) {
+                            const tag = curr.tagName ? curr.tagName.toLowerCase() : '';
+                            const testId = curr.getAttribute ? (curr.getAttribute('data-testid') || '') : '';
+                            const cls = typeof curr.className === 'string' ? curr.className : '';
+                            const role = curr.getAttribute ? (curr.getAttribute('role') || '') : '';
+                            if (tag === 'details' || tag === 'section' || tag === 'li' ||
+                                /card|thought|thinking|subagent|cot|reasoning/i.test(testId) ||
+                                /card|thought|thinking|subagent|cot|reasoning/i.test(cls) ||
+                                role === 'region') {
+                                candidate = curr;
+                                break;
+                            }
+                            if (curr.parentElement === root) {
+                                candidate = curr;
+                                break;
+                            }
+                            curr = curr.parentElement;
+                        }
+                        return candidate !== root ? candidate : target;
+                    };
+
+                    Array.from(root.querySelectorAll('*')).forEach((el) => {
+                        if (!el.parentElement) return;
+                        const txt = (el.innerText || el.textContent || '').trim();
+                        if (cotKeywords.test(txt)) {
+                            const container = getRemovableContainer(el);
+                            if (container && container !== root) container.remove();
+                        }
+                    });
+                },
+                getMessageEls() {
+                    const direct = Array.from(document.querySelectorAll("[data-testid='assistant-message']"));
+                    if (direct.length) return direct;
+
+                    const inp = this.getInput();
+                    const all = Array.from(document.querySelectorAll("[data-testid*='message'], [data-testid*='response']"))
+                        .filter((el) => {
+                            if (inp && (inp.contains(el) || el.contains(inp) || el === inp)) return false;
+                            const tid = (el.getAttribute('data-testid') || '').toLowerCase();
+                            if (tid.includes('user')) return false;
+                            if (el.closest("nav, aside, form, [data-testid*='user']")) return false;
+                            const text = (el.innerText || el.textContent || '').trim();
+                            if (text.length < 5) return false;
+                            return Boolean(el.querySelector("p[dir='auto'], p, pre, code, ul, ol, h1, h2, h3, strong, em"));
+                        });
+                    return all.filter((el) => !all.some((o) => o !== el && o.contains(el)));
+                },
+                isGenerating() {
+                    const stopBtn = document.querySelector("[data-testid='composer-stop-button']") ||
+                        document.querySelector("button[aria-label='Dừng']") ||
+                        document.querySelector("button[aria-label='Stop']") ||
+                        document.querySelector("button[aria-label='Cancel']");
+                    if (stopBtn && isVisible(stopBtn)) return true;
+
+                    const msgs = this.getMessageEls();
+                    const lastMsg = msgs.length ? msgs[msgs.length - 1] : null;
+                    if (lastMsg) {
+                        const complete = lastMsg.getAttribute('data-streaming-complete');
+                        const state = lastMsg.getAttribute('data-streaming-state');
+                        if (complete === 'true' || state === 'DONE') return false;
+                        if (complete === 'false' || state === 'STREAMING') return true;
+
+                        const thinkingEl = lastMsg.querySelector(
+                            "[data-testid='thinking-status'], [data-testid*='subagent'], [data-testid*='cot'], [data-testid*='thought']"
+                        );
+                        if (thinkingEl && isVisible(thinkingEl)) {
+                            const t = (thinkingEl.innerText || thinkingEl.textContent || '').trim();
+                            if (!/hiển\s*thị|ẩn\s*suy|show|hide|view/i.test(t)) return true;
+                        }
+                    }
+                    return false;
+                },
+                cleanMessageClone(el) {
+                    const clone = el.cloneNode(true);
+                    clone.querySelectorAll(
+                        "button, svg, [role='button'], [aria-label*='Copy'], [aria-label*='Like'], [aria-label*='Feedback'], " +
+                        "[aria-label*='Dislike'], [aria-label*='Sao chép'], [aria-label*='Thích'], .sr-only"
+                    ).forEach((n) => n.remove());
+                    this._removeThinkingElements(clone);
+                    return clone;
+                }
             }
         };
 
@@ -1083,12 +1212,21 @@
                 return;
             }
 
-            // Lexical Editor (Gemini giao diện mới dùng data-lexical-editor="true") — phải kiểm tra TRƯỚC nhánh Quill cũ
-            if (inputEl.getAttribute('data-lexical-editor') === 'true' || inputEl.closest("[data-lexical-editor='true']")) {
+            // Lexical Editor (Meta AI & Gemini giao diện mới dùng data-lexical-editor="true") — phải kiểm tra TRƯỚC nhánh Quill cũ
+            if (currentPlatform === 'meta' || inputEl.getAttribute('data-lexical-editor') === 'true' || inputEl.closest("[data-lexical-editor='true']")) {
                 const editorEl = (inputEl.getAttribute('data-lexical-editor') === 'true' || inputEl.isContentEditable)
                     ? inputEl
                     : (inputEl.querySelector("div[data-lexical-editor='true'], [contenteditable='true']") || inputEl);
                 editorEl.focus();
+                try {
+                    const targetNode = editorEl.querySelector('p') || editorEl;
+                    const sel = window.getSelection();
+                    const range = document.createRange();
+                    range.selectNodeContents(targetNode);
+                    range.collapse(false);
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                } catch (_) {}
                 try {
                     if ((editorEl.innerText || editorEl.textContent || '').trim().length > 0) {
                         document.execCommand('selectAll', false, null);
@@ -1637,7 +1775,26 @@
             }
             const initialChatGptErrCount = getChatGptErrorBanners().length;
             clickSend(sendBtn, inputEl);
-            await sleep(850);
+
+            // Meta AI có thể bật popup xác nhận "Bỏ câu lệnh?" / "Discard" khi ghi đè draft cũ
+            if (currentPlatform === 'meta') {
+                for (let d = 0; d < 3; d++) {
+                    await sleep(300);
+                    const dialog = document.querySelector("[role='dialog'], [aria-modal='true'], div[data-testid*='dialog'], div[data-testid*='modal']");
+                    if (!dialog || !isVisible(dialog)) continue;
+                    const discardBtn = Array.from(dialog.querySelectorAll("button, [role='button']")).find((b) => {
+                        const t = (b.innerText || b.textContent || '').trim();
+                        return t === 'Bỏ' || /^discard$/i.test(t);
+                    });
+                    if (discardBtn) {
+                        discardBtn.click();
+                        break;
+                    }
+                }
+            } else {
+                await sleep(850);
+            }
+
             if (currentPlatform === 'chatgpt') {
                 const earlyErrs = getChatGptErrorBanners();
                 if (earlyErrs.length > initialChatGptErrCount) {
@@ -1688,7 +1845,7 @@
                     subtree: true,
                     characterData: true,
                     attributes: true,
-                    attributeFilter: ['data-testid', 'data-is-streaming', 'class', 'disabled', 'aria-disabled']
+                    attributeFilter: ['data-testid', 'data-is-streaming', 'data-streaming-complete', 'data-streaming-state', 'class', 'disabled', 'aria-disabled']
                 });
             }
 
