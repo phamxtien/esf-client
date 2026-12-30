@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Blogger AI Writer - Universal Web AI Bridge
 // @namespace    https://efficientsmartflow.blogspot.com/
-// @version      1.0.15
+// @version      1.0.16
 // @description  Kết nối trực tiếp màn hình soạn bài Blogger với Web AI (ChatGPT, Claude, Gemini, DeepSeek, Grok, Qwen, Copilot, Meta AI) đang mở trên Google Chrome qua Tampermonkey.
 // @author       Pham Xuan Tien
 // @updateURL    https://raw.githubusercontent.com/phamxtien/esf-client/main/blogger_web_ai.user.js
@@ -38,7 +38,7 @@
 
     if (window.top !== window.self) return;
 
-    const SCRIPT_VERSION = '1.0.15';
+    const SCRIPT_VERSION = '1.0.16';
     const USERSCRIPT_REMOTE_URL = 'https://raw.githubusercontent.com/phamxtien/esf-client/main/blogger_web_ai.user.js';
     const HB_PREFIX = 'bwai_hb_';
     const TASK_KEY = 'bwai_task';
@@ -57,6 +57,26 @@
         { id: 'copilot', label: 'Copilot', url: 'https://copilot.microsoft.com/' },
         { id: 'meta', label: 'Meta AI', url: 'https://www.meta.ai/' }
     ];
+
+    const WEB_AI_PROMPT_PROFILES = {
+        chatgpt:  { maxInlineTextChars: 12000, maxInlinePromptChars: 15000, supportsFileAttach: true,  attachOrder: ['drop', 'fileInput', 'paste'] },
+        gemini:   { maxInlineTextChars: 16000, maxInlinePromptChars: 18000, supportsFileAttach: true,  attachOrder: ['drop', 'paste', 'fileInput'] },
+        claude:   { maxInlineTextChars: 16000, maxInlinePromptChars: 18000, supportsFileAttach: true,  attachOrder: ['fileInput', 'drop', 'paste'] },
+        deepseek: { maxInlineTextChars: 16000, maxInlinePromptChars: 18000, supportsFileAttach: true,  attachOrder: ['fileInput', 'drop', 'paste'] },
+        grok:     { maxInlineTextChars: 16000, maxInlinePromptChars: 18000, supportsFileAttach: true,  attachOrder: ['fileInput', 'drop', 'paste'] },
+        qwen:     { maxInlineTextChars: 16000, maxInlinePromptChars: 18000, supportsFileAttach: true,  attachOrder: ['fileInput', 'drop', 'paste'] },
+        copilot:  { maxInlineTextChars: 5000,  maxInlinePromptChars: 6000,  supportsFileAttach: true,  attachOrder: ['fileInput', 'drop', 'paste'] },
+        meta:     { maxInlineTextChars: 16000, maxInlinePromptChars: 16000, supportsFileAttach: false, attachOrder: [] }
+    };
+
+    function getWebAiPromptProfile(platform) {
+        return WEB_AI_PROMPT_PROFILES[platform] || {
+            maxInlineTextChars: 16000,
+            maxInlinePromptChars: 18000,
+            supportsFileAttach: true,
+            attachOrder: ['fileInput', 'drop', 'paste']
+        };
+    }
 
     function detectPlatform() {
         const host = window.location.hostname.toLowerCase();
@@ -387,15 +407,20 @@
             'log', 'ini', 'conf', 'env', 'py', 'js', 'ts', 'sql', 'sh', 'css', 'html', 'htm', 'rtf'
         ]);
 
-        // Giữ sẵn bản dataUrl nếu file <= 4 MB để gửi tệp trực tiếp sang ChatGPT (tránh làm dài prompt)
+        // Giữ sẵn bản dataUrl nếu file <= 4 MB để gửi tệp trực tiếp sang Web AI (tránh làm dài prompt)
         const dataUrl = file.size <= MAX_BINARY_FILE_BYTES ? await readFileAsDataUrl(file) : '';
+        const MAX_ATTACH_TEXT_CHARS = 500000;
 
         if (ext === 'docx' || ext === 'odt' || ext === 'ods') {
             const buf = await file.arrayBuffer();
             const targetEntries = ext === 'docx' ? ['word/document.xml'] : ['content.xml'];
             const xml = await extractZipEntryText(buf, targetEntries);
-            let extracted = xmlToReadableText(xml, ext);
-            if (!extracted && !dataUrl) throw new Error(`File ${name} không có nội dung văn bản.`);
+            const rawExtracted = xmlToReadableText(xml, ext);
+            if (!rawExtracted && !dataUrl) throw new Error(`File ${name} không có nội dung văn bản.`);
+            const fullText = rawExtracted.length > MAX_ATTACH_TEXT_CHARS
+                ? rawExtracted.slice(0, MAX_ATTACH_TEXT_CHARS) + '\n... [Đã cắt bớt ở 500.000 ký tự]'
+                : rawExtracted;
+            let extracted = rawExtracted;
             let truncated = false;
             if (extracted.length > MAX_TEXT_CTX_CHARS) {
                 extracted = extracted.slice(0, MAX_TEXT_CTX_CHARS) + '\n... [Đã cắt bớt do quá dài]';
@@ -408,19 +433,25 @@
                 mime,
                 kind: 'text',
                 text: extracted,
+                fullText,
                 truncated,
                 dataUrl
             };
         }
 
         if (textExts.has(ext) || (file.type && file.type.startsWith('text/'))) {
-            let content = await file.text();
+            let rawContent = await file.text();
             if (ext === 'html' || ext === 'htm') {
-                const parsed = parseHtmlSafely(content);
+                const parsed = parseHtmlSafely(rawContent);
                 if (parsed && parsed.body) {
-                    content = (parsed.body.innerText || parsed.body.textContent || content).trim();
+                    rawContent = (parsed.body.innerText || parsed.body.textContent || rawContent).trim();
                 }
             }
+            const trimmedRaw = rawContent.trim();
+            const fullText = trimmedRaw.length > MAX_ATTACH_TEXT_CHARS
+                ? trimmedRaw.slice(0, MAX_ATTACH_TEXT_CHARS) + '\n... [Đã cắt bớt ở 500.000 ký tự]'
+                : trimmedRaw;
+            let content = trimmedRaw;
             let truncated = false;
             if (content.length > MAX_TEXT_CTX_CHARS) {
                 content = content.slice(0, MAX_TEXT_CTX_CHARS) + '\n... [Đã cắt bớt do quá dài]';
@@ -432,7 +463,8 @@
                 size: file.size,
                 mime,
                 kind: 'text',
-                text: content.trim(),
+                text: content,
+                fullText,
                 truncated,
                 dataUrl
             };
@@ -1494,11 +1526,119 @@
             return dt;
         }
 
+        function readInputText(inputEl) {
+            if (!inputEl) return '';
+            if (inputEl.tagName === 'TEXTAREA' || inputEl.tagName === 'INPUT') {
+                return String(inputEl.value || '');
+            }
+            return String(inputEl.innerText || inputEl.textContent || '');
+        }
+
+        async function clearInputValue(inputEl) {
+            if (!inputEl) return;
+            try {
+                inputEl.focus();
+                if (inputEl.tagName === 'TEXTAREA' || inputEl.tagName === 'INPUT') {
+                    const proto = inputEl.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                    const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                    if (nativeSetter) nativeSetter.call(inputEl, '');
+                    else inputEl.value = '';
+                    inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+                    inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+                    return;
+                }
+                if (currentPlatform === 'grok' || inputEl.classList.contains('tiptap')) {
+                    try {
+                        const pageDoc = (typeof unsafeWindow !== 'undefined' && unsafeWindow && unsafeWindow.document) ? unsafeWindow.document : document;
+                        const pageInput = (pageDoc !== document)
+                            ? (pageDoc.querySelector('div.tiptap.ProseMirror') || pageDoc.querySelector("div[aria-label='Message Grok']") || inputEl)
+                            : inputEl;
+                        const rawEl = (pageInput && pageInput.editor) ? pageInput : (inputEl.wrappedJSObject || inputEl);
+                        if (rawEl && rawEl.editor && rawEl.editor.commands && typeof rawEl.editor.commands.clearContent === 'function') {
+                            rawEl.editor.commands.clearContent(true);
+                        }
+                    } catch (_) {}
+                }
+                try {
+                    const sel = window.getSelection();
+                    const range = document.createRange();
+                    range.selectNodeContents(inputEl);
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                    document.execCommand('selectAll', false, null);
+                    document.execCommand('delete', false, null);
+                } catch (_) {}
+                if (readInputText(inputEl).trim().length > 0) {
+                    while (inputEl.firstChild) inputEl.removeChild(inputEl.firstChild);
+                }
+                inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+                inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+                const parentComp = inputEl.closest('rich-textarea, input-area-v2, form, [data-testid*="composer"]');
+                if (parentComp && parentComp !== inputEl) {
+                    parentComp.dispatchEvent(new Event('input', { bubbles: true }));
+                    parentComp.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+                await sleep(80);
+            } catch (e) {
+                console.warn('[Blogger AI Writer] Lỗi khi xóa nội dung ô nhập:', e);
+            }
+        }
+
+        function detectInputTruncation(inputEl, expectedText, expectedMarker = '') {
+            const expected = String(expectedText || '');
+            const actual = readInputText(inputEl);
+            const expectedLen = expected.trim().length;
+            const actualLen = actual.trim().length;
+            const expectedNonWs = expected.replace(/\s+/g, '').length;
+            const actualNonWs = actual.replace(/\s+/g, '').length;
+            const missingMarker = Boolean(expectedMarker && expected.includes(expectedMarker) && !actual.includes(expectedMarker));
+            const ratioLoss = expectedNonWs >= 500 && actualNonWs < expectedNonWs * 0.92;
+            const absLoss = expectedNonWs >= 500 && (expectedNonWs - actualNonWs) > 200;
+            return {
+                truncated: Boolean(missingMarker || ratioLoss || absLoss),
+                missingMarker,
+                expectedLen,
+                actualLen,
+                expectedNonWs,
+                actualNonWs
+            };
+        }
+
+        function getUploadErrorBanners() {
+            const errRe = /failed\s+to\s+upload|unable\s+to\s+upload|cannot\s+upload|can['’]?t\s+upload|upload\s+failed|unsupported\s+file|file\s+type\s+(?:is\s+)?not\s+supported|file\s+(?:is\s+)?too\s+large|exceeds?\s+(?:the\s+)?(?:size|file|upload)\s+limit|reached\s+.*upload\s+limit|usage\s+limit|limit\s+for\s+file\s+uploads|không\s+thể\s+tải\s+(?:lên|tệp)|tệp\s+không\s+được\s+hỗ\s+trợ|định\s+dạng\s+không\s+hỗ\s+trợ|vượt\s+quá\s+(?:giới\s+hạn|dung\s+lượng)|đạt\s+giới\s+hạn\s+tải/i;
+            const candidates = Array.from(document.querySelectorAll(
+                '[role="alert"], [role="status"], .mat-mdc-snack-bar-label, mat-snack-bar-container, simple-snack-bar, .text-token-text-error, [class*="toast"], [class*="snackbar"], [class*="error-message"], [class*="text-red"]'
+            ));
+            const seen = new Set();
+            const hits = [];
+            for (const el of candidates) {
+                if (!isVisible(el)) continue;
+                const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                if (!txt || txt.length > 400 || seen.has(txt)) continue;
+                if (errRe.test(txt)) {
+                    seen.add(txt);
+                    hits.push(txt);
+                }
+            }
+            return hits;
+        }
+
         function getComposerScope(inputEl) {
             if (!inputEl) return document.body;
-            return inputEl.closest('form') ||
-                inputEl.closest('[data-testid*="composer"], fieldset, rich-textarea') ||
-                document.body;
+            if (currentPlatform === 'gemini') {
+                const geminiScope = inputEl.closest(
+                    'input-container, input-area-v2, .input-area-container, [data-testid*="input-area"], [data-testid*="composer"], form'
+                );
+                if (geminiScope) return geminiScope;
+                const rich = inputEl.closest('rich-textarea');
+                if (rich && rich.parentElement && rich.parentElement !== document.body) {
+                    return rich.parentElement;
+                }
+                if (rich) return rich;
+            }
+            return inputEl.closest(
+                'form, input-container, input-area-v2, .input-area-container, [data-testid*="composer"], [data-testid*="chat-input"], fieldset, [class*="composer"], [class*="chat-input"], [class*="input-area"], [class*="query-bar"], #m365-chat-input-shared-container, rich-textarea'
+            ) || document.body;
         }
 
         function getAttachmentSnapshot(scope, inputEl, fileNames) {
@@ -1506,22 +1646,22 @@
             const isOutsideInput = (el) => !inputEl || (el !== inputEl && !inputEl.contains(el));
 
             const removeBtns = Array.from(scope.querySelectorAll(
-                'button[aria-label*="Remove" i], button[aria-label*="Delete" i], button[aria-label*="Xóa" i], button[aria-label*="Gỡ" i], [data-testid*="remove"], [data-testid*="attachment"], [data-testid*="file-tile"]'
-            )).filter(isOutsideInput).length;
+                'button[aria-label*="Remove" i], button[aria-label*="Delete" i], button[aria-label*="Cancel" i], button[aria-label*="Close" i], button[aria-label*="Xóa" i], button[aria-label*="Gỡ" i], button[aria-label*="Hủy" i], button[aria-label*="Bỏ" i], [data-testid*="remove"], [data-testid*="attachment"], [data-testid*="file-tile"], [data-testid*="file-preview"], [data-testid*="file-chip"], [data-testid*="uploaded-file"], [data-test-id*="file-preview"], [data-test-id*="attachment"], uploader-file-preview, file-preview, [class*="file-preview"], [class*="attachment-card"], [class*="file-chip"], [class*="file-card"], mat-chip, mat-chip-row'
+            )).filter((el) => isOutsideInput(el) && isVisible(el)).length;
 
             const previewImgs = Array.from(scope.querySelectorAll(
-                'img[src^="blob:"], img[src^="data:"], img[src*="oaiusercontent.com"], img[alt*="Uploaded" i], img[alt*="attachment" i], [style*="blob:"], [style*="oaiusercontent.com"]'
+                'img[src^="blob:"], img[src^="data:"], img[src*="oaiusercontent.com"], img[src*="googleusercontent.com"], img[alt*="Uploaded" i], img[alt*="attachment" i], [style*="blob:"], [style*="oaiusercontent.com"]'
             )).filter(isOutsideInput).length;
 
             const progressEls = Array.from(scope.querySelectorAll(
-                '[role="progressbar"], [aria-busy="true"], [data-testid*="upload"], .animate-spin'
+                '[role="progressbar"], [aria-busy="true"], [data-testid*="upload-progress"], [data-testid*="upload"], .animate-spin, mat-progress-spinner, mat-progress-bar, .mat-mdc-progress-spinner, .mat-mdc-progress-bar, [class*="upload-progress"], [class*="uploading"]'
             )).filter((el) => isOutsideInput(el) && isVisible(el)).length;
 
             let scopeText = '';
             try {
                 const clone = scope.cloneNode(true);
                 if (inputEl) {
-                    clone.querySelectorAll('#prompt-textarea, [contenteditable="true"], textarea').forEach((n) => n.remove());
+                    clone.querySelectorAll('#prompt-textarea, div.ql-editor, [data-lexical-editor="true"], [contenteditable="true"], textarea').forEach((n) => n.remove());
                 }
                 scopeText = (clone.textContent || '').toLowerCase();
             } catch (_) {}
@@ -1553,7 +1693,7 @@
             if (!scope || scope === document.body) return false;
             const isOutsideInput = (el) => !inputEl || (el !== inputEl && !inputEl.contains(el));
             const spinners = Array.from(scope.querySelectorAll(
-                '[role="progressbar"], [aria-busy="true"], [data-testid*="upload-progress"], .animate-spin'
+                '[role="progressbar"], [aria-busy="true"], [data-testid*="upload-progress"], .animate-spin, mat-progress-spinner, mat-progress-bar, .mat-mdc-progress-spinner, .mat-mdc-progress-bar, [class*="upload-progress"], [class*="uploading"]'
             )).filter((el) => isOutsideInput(el) && isVisible(el));
             return spinners.length > 0;
         }
@@ -1568,8 +1708,35 @@
             return true;
         }
 
+        function collectDeepFileInputs(root) {
+            const found = [];
+            if (!root) return found;
+            const visited = new Set();
+            const walk = (node) => {
+                if (!node || visited.has(node)) return;
+                visited.add(node);
+                if (node.querySelectorAll) {
+                    try {
+                        node.querySelectorAll('input[type="file"]').forEach((inp) => found.push(inp));
+                        const all = node.querySelectorAll('*');
+                        for (let i = 0; i < all.length; i++) {
+                            if (all[i].shadowRoot) walk(all[i].shadowRoot);
+                        }
+                    } catch (_) {}
+                }
+            };
+            walk(root);
+            return found;
+        }
+
         async function attachFilesToWebAI(attachments, inputEl) {
             if (!Array.isArray(attachments) || !attachments.length) return;
+            const profile = getWebAiPromptProfile(currentPlatform);
+            const rawNames = attachments.map((a) => (a && a.name) || 'attachment').filter(Boolean);
+            if (!profile.supportsFileAttach) {
+                throw new Error(`Nền tảng ${currentPlatform} không hỗ trợ đính kèm tệp trực tiếp vào khung chat (${rawNames.join(', ')}). Vui lòng rút gọn nội dung hoặc chuyển sang nền tảng hỗ trợ tệp (Gemini, ChatGPT, Claude, DeepSeek...).`);
+            }
+
             setBadge(`Đang đính kèm ${attachments.length} file...`, '#3b82f6');
 
             const files = [];
@@ -1588,16 +1755,28 @@
                 throw new Error('Không thể giải mã dữ liệu tệp đính kèm để gửi sang ' + currentPlatform + '.');
             }
 
+            const initialUploadErrors = new Set(getUploadErrorBanners());
+            const checkUploadErrorBanner = () => {
+                const currentErrs = getUploadErrorBanners();
+                for (const msg of currentErrs) {
+                    if (!initialUploadErrors.has(msg)) {
+                        throw new Error(`Không thể đính kèm tệp (${fileNames.join(', ')}) lên ${currentPlatform}: ${msg}`);
+                    }
+                }
+            };
+
             const scope = getComposerScope(inputEl);
             const beforeSnap = getAttachmentSnapshot(scope, inputEl, fileNames);
             const waitDetected = async (timeoutMs) => {
                 const deadline = Date.now() + timeoutMs;
                 while (Date.now() < deadline) {
+                    checkUploadErrorBanner();
                     if (isAttachmentDetected(beforeSnap, getAttachmentSnapshot(scope, inputEl, fileNames))) {
                         return true;
                     }
                     await sleep(120);
                 }
+                checkUploadErrorBanner();
                 return isAttachmentDetected(beforeSnap, getAttachmentSnapshot(scope, inputEl, fileNames));
             };
 
@@ -1608,9 +1787,9 @@
             };
             const collectFileInputs = () => {
                 const scopeInputs = scope && scope !== document.body
-                    ? Array.from(scope.querySelectorAll('input[type="file"]'))
+                    ? collectDeepFileInputs(scope)
                     : [];
-                const docInputs = Array.from(document.querySelectorAll('input[type="file"]'));
+                const docInputs = collectDeepFileInputs(document);
                 const merged = Array.from(new Set([...scopeInputs, ...docInputs]));
                 return merged
                     .filter((inp) => !(hasNonImage && isImageOnlyInput(inp)))
@@ -1622,7 +1801,7 @@
                     });
             };
 
-            const tryFileInputs = async (verifyDom) => {
+            const tryFileInputs = async () => {
                 const orderedInputs = collectFileInputs();
                 const fallbackSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'files')?.set;
                 for (const fInput of orderedInputs) {
@@ -1637,53 +1816,68 @@
                         else fInput.files = dt.files;
                         fInput.dispatchEvent(new Event('input', { bubbles: true }));
                         fInput.dispatchEvent(new Event('change', { bubbles: true }));
-                        if (!verifyDom) return true;
-                        if (await waitDetected(1000)) return true;
-                    } catch (_) {}
+                        if (await waitDetected(1200)) return true;
+                    } catch (err) {
+                        if (err && /Không thể đính kèm tệp/.test(err.message || '')) throw err;
+                    }
                 }
                 return false;
             };
 
-            const tryPaste = async (verifyDom) => {
+            const tryPaste = async () => {
                 if (!inputEl) return false;
                 try {
                     inputEl.focus();
                     const dt = buildFileTransfer(files);
-                    const ok = inputEl.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
-                    if (!verifyDom) return Boolean(ok);
-                    if (await waitDetected(1000)) return true;
-                } catch (_) {}
+                    inputEl.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+                    if (await waitDetected(1200)) return true;
+                } catch (err) {
+                    if (err && /Không thể đính kèm tệp/.test(err.message || '')) throw err;
+                }
                 return false;
             };
 
-            const tryDrop = async (target, verifyDom) => {
+            const tryDrop = async (target) => {
                 if (!target) return false;
                 try {
                     dispatchDropSequence(target, files);
-                    if (!verifyDom) return true;
-                    if (await waitDetected(1200)) return true;
-                } catch (_) {}
+                    if (await waitDetected(1300)) return true;
+                } catch (err) {
+                    if (err && /Không thể đính kèm tệp/.test(err.message || '')) throw err;
+                }
                 return false;
             };
 
+            const dropTargets = [];
+            const pushTarget = (el) => {
+                if (el && !dropTargets.includes(el)) dropTargets.push(el);
+            };
+            pushTarget(scope);
+            if (inputEl && inputEl !== scope) pushTarget(inputEl);
+            const mainEl = document.querySelector('input-area-v2, main, [role="main"]');
+            if (mainEl && mainEl !== scope && mainEl !== inputEl) pushTarget(mainEl);
+
             let attached = false;
-            if (currentPlatform === 'chatgpt') {
-                // ChatGPT: ưu tiên React Dropzone trên composer/form, xác minh DOM trước khi dừng
-                attached = await tryDrop(scope, true);
-                if (!attached) attached = await tryFileInputs(true);
-                if (!attached) attached = await tryPaste(true);
-                if (!attached && inputEl && inputEl !== scope) attached = await tryDrop(inputEl, true);
-                if (!attached) {
-                    const mainEl = document.querySelector('main');
-                    if (mainEl && mainEl !== scope) attached = await tryDrop(mainEl, true);
+            const order = Array.isArray(profile.attachOrder) && profile.attachOrder.length
+                ? profile.attachOrder
+                : ['fileInput', 'drop', 'paste'];
+
+            for (const method of order) {
+                if (attached) break;
+                if (method === 'drop') {
+                    for (const target of dropTargets) {
+                        attached = await tryDrop(target);
+                        if (attached) break;
+                    }
+                } else if (method === 'fileInput') {
+                    attached = await tryFileInputs();
+                } else if (method === 'paste') {
+                    attached = await tryPaste();
                 }
-                if (!attached) {
-                    throw new Error(`Không thể đính kèm tệp (${fileNames.join(', ')}) lên ChatGPT. Hãy kiểm tra lại tab ChatGPT (đăng nhập / giới hạn tải tệp) rồi thử lại.`);
-                }
-            } else {
-                attached = await tryFileInputs(false);
-                if (!attached) attached = await tryPaste(false);
-                if (!attached) attached = await tryDrop(scope || inputEl, false);
+            }
+
+            if (!attached) {
+                throw new Error(`Không thể đính kèm tệp (${fileNames.join(', ')}) lên ${currentPlatform}. Nền tảng có thể không hỗ trợ loại tệp này, đã hết giới hạn tải tệp hoặc chưa đăng nhập — vui lòng kiểm tra lại tab ${currentPlatform} rồi thử lại.`);
             }
 
             // Chờ tệp bắt đầu tải & hoàn tất vòng xoay upload trong composer (tối đa 25s)
@@ -1693,6 +1887,7 @@
             let clearStreak = 0;
             while (Date.now() < uploadDeadline) {
                 if (cancelledTask) throw new Error('Người dùng đã hủy tác vụ.');
+                checkUploadErrorBanner();
                 if (!hasPendingUploadInComposer(inputEl)) {
                     clearStreak++;
                     if (clearStreak >= 3) break;
@@ -1700,6 +1895,10 @@
                     clearStreak = 0;
                 }
                 await sleep(250);
+            }
+            checkUploadErrorBanner();
+            if (hasPendingUploadInComposer(inputEl)) {
+                throw new Error(`Tệp đính kèm (${fileNames.join(', ')}) chưa tải xong trên ${currentPlatform} sau 25 giây. Vui lòng kiểm tra lại tab ${currentPlatform} rồi thử lại.`);
             }
             await sleep(attachments.length > 1 ? 800 : 400);
         }
@@ -1737,29 +1936,82 @@
             }
             if (!inputEl) throw new Error('Không tìm thấy ô nhập câu lệnh trên trang ' + currentPlatform);
 
-            if (attachments && attachments.length) {
-                await attachFilesToWebAI(attachments, inputEl);
+            const profile = getWebAiPromptProfile(currentPlatform);
+            const effectiveAttachments = Array.isArray(attachments) ? attachments.slice() : [];
+            const doneMarker = `[BLOG_DONE_${taskId}]`;
+            const markerHint = `\n\n(Lưu ý hệ thống: Khi hoàn tất toàn bộ nội dung, hãy kết thúc bằng dòng cuối cùng chính xác là: ${doneMarker})`;
+            let finalPrompt = promptText + markerHint;
+            let autoAttachedPromptMd = false;
+
+            const buildPromptMdAttachment = () => ({
+                name: 'blogger_prompt_context.md',
+                mime: 'text/markdown',
+                dataUrl: encodeUtf8ToDataUrl(promptText, 'text/markdown')
+            });
+            const buildShortPromptWithMd = () =>
+                `Hãy đọc toàn bộ yêu cầu, cấu trúc định dạng đầu ra và tài liệu tham chiếu trong tệp đính kèm \`blogger_prompt_context.md\` rồi thực hiện đầy đủ, chính xác tất cả chỉ dẫn trong đó.${markerHint}`;
+
+            if (profile.supportsFileAttach && promptText.length > profile.maxInlinePromptChars) {
+                console.log(`[Blogger AI Writer] Prompt dài ${promptText.length} ký tự (> ${profile.maxInlinePromptChars}) trên ${currentPlatform} -> tự động đóng gói thành blogger_prompt_context.md`);
+                effectiveAttachments.push(buildPromptMdAttachment());
+                finalPrompt = buildShortPromptWithMd();
+                autoAttachedPromptMd = true;
+            }
+
+            if (effectiveAttachments.length) {
+                await attachFilesToWebAI(effectiveAttachments, inputEl);
             }
 
             const initialEls = adapter.getMessageEls();
             const initialCount = initialEls.length;
             const initialLast = initialCount > 0 ? (initialEls[initialCount - 1].innerText || '').trim() : '';
 
-            const doneMarker = `[BLOG_DONE_${taskId}]`;
-            const markerHint = `\n\n(Lưu ý hệ thống: Khi hoàn tất toàn bộ nội dung, hãy kết thúc bằng dòng cuối cùng chính xác là: ${doneMarker})`;
-            const fullPrompt = promptText + markerHint;
+            const scopeBeforeInput = getComposerScope(inputEl);
+            const snapBeforeInput = getAttachmentSnapshot(scopeBeforeInput, inputEl, []);
 
             setBadge('Đang gửi prompt...', '#3b82f6');
-            await injectPromptToInput(inputEl, fullPrompt);
+            await injectPromptToInput(inputEl, finalPrompt);
             await sleep(250);
 
-            const filledLen = (inputEl.value !== undefined ? inputEl.value : (inputEl.innerText || inputEl.textContent || '')).trim().length;
+            // Truncation Guard: phát hiện ô nhập bị Web AI tự cắt ngắn ký tự
+            if (!autoAttachedPromptMd) {
+                const truncInfo = detectInputTruncation(inputEl, finalPrompt, doneMarker);
+                if (truncInfo.truncated) {
+                    const snapAfterInput = getAttachmentSnapshot(scopeBeforeInput, inputEl, []);
+                    const autoConvertedToPastedChip = Boolean(
+                        isAttachmentDetected(snapBeforeInput, snapAfterInput) &&
+                        truncInfo.actualLen < 50
+                    );
+                    if (autoConvertedToPastedChip) {
+                        console.log(`[Blogger AI Writer] ${currentPlatform} tự chuyển nội dung paste dài thành thẻ đính kèm -> bổ sung chỉ dẫn kết thúc.`);
+                        await injectPromptToInput(inputEl, `Hãy đọc toàn bộ nội dung vừa dán đính kèm ở trên và thực hiện đầy đủ, chính xác mọi yêu cầu trong đó.${markerHint}`);
+                        await sleep(150);
+                    } else {
+                        console.warn(`[Blogger AI Writer] Truncation Guard: ô nhập ${currentPlatform} bị cắt ngắn (${truncInfo.actualLen}/${truncInfo.expectedLen} ký tự, missingMarker=${truncInfo.missingMarker}).`);
+                        await clearInputValue(inputEl);
+                        if (!profile.supportsFileAttach) {
+                            throw new Error(
+                                `Ô nhập của ${currentPlatform} đã cắt ngắn câu lệnh (chỉ nhận ${truncInfo.actualLen.toLocaleString()}/${truncInfo.expectedLen.toLocaleString()} ký tự) và nền tảng này không hỗ trợ đính kèm tệp .md. Vui lòng rút gọn nội dung hoặc chuyển sang nền tảng hỗ trợ tệp (Gemini, ChatGPT, Claude, DeepSeek...).`
+                            );
+                        }
+                        const mdAtt = buildPromptMdAttachment();
+                        effectiveAttachments.push(mdAtt);
+                        await attachFilesToWebAI([mdAtt], inputEl);
+                        finalPrompt = buildShortPromptWithMd();
+                        autoAttachedPromptMd = true;
+                        await injectPromptToInput(inputEl, finalPrompt);
+                        await sleep(200);
+                    }
+                }
+            }
+
+            const filledLen = readInputText(inputEl).trim().length;
             if (filledLen === 0) {
                 const tagDesc = inputEl.tagName.toLowerCase() + (inputEl.className ? '.' + String(inputEl.className).trim().split(/\s+/)[0] : '');
                 throw new Error(`Tìm thấy ô nhập (${tagDesc}) nhưng không điền được câu lệnh trên trang ${currentPlatform}.`);
             }
 
-            const hasAttachments = Boolean(attachments && attachments.length);
+            const hasAttachments = effectiveAttachments.length > 0;
             let sendBtn = adapter.getSendButton();
             const maxBtnWaitLoops = hasAttachments ? 110 : 6;
             const btnWaitMs = hasAttachments ? 250 : 140;
@@ -3053,6 +3305,7 @@
             bodyContent = String(cleaned.html || '').trim();
         }
 
+        const fullBodyContent = bodyContent;
         let truncated = false;
         if (bodyContent.length > MAX_TEXT_CTX_CHARS) {
             bodyContent = bodyContent.slice(0, MAX_TEXT_CTX_CHARS) +
@@ -3060,20 +3313,22 @@
             truncated = true;
         }
 
-        const hasAny = Boolean(title || labels || description || bodyContent);
-        let formattedBlock = '';
-        if (hasAny) {
+        const hasAny = Boolean(title || labels || description || fullBodyContent);
+        const buildPostBlock = (bodyText) => {
+            if (!hasAny) return '';
             const modeLabel = mode === 'html' ? 'HTML' : 'Văn bản thuần';
             const headerLines = [`--- BÀI VIẾT HIỆN TẠI ĐANG SOẠN THẢO TRÊN BLOGGER (${modeLabel}) ---`];
             if (title) headerLines.push(`Tiêu đề hiện tại: ${title}`);
             if (labels) headerLines.push(`Nhãn hiện tại: ${labels}`);
             if (description) headerLines.push(`Mô tả tìm kiếm hiện tại: ${description}`);
             const sections = [headerLines.join('\n')];
-            if (bodyContent) {
-                sections.push(`Nội dung hiện tại:\n${bodyContent}`);
+            if (bodyText) {
+                sections.push(`Nội dung hiện tại:\n${bodyText}`);
             }
-            formattedBlock = sections.join('\n\n');
-        }
+            return sections.join('\n\n');
+        };
+        const formattedBlock = buildPostBlock(bodyContent);
+        const fullFormattedBlock = buildPostBlock(fullBodyContent);
 
         const textForWords = plainText || (rawHtml ? rawHtml.replace(/<[^>]*>/g, ' ') : '');
         const wordCount = textForWords.trim()
@@ -3088,8 +3343,9 @@
             description,
             body: bodyContent,
             formattedBlock,
-            charCount: formattedBlock.length,
-            bodyCharCount: bodyContent.length,
+            fullFormattedBlock,
+            charCount: fullFormattedBlock.length,
+            bodyCharCount: fullBodyContent.length,
             wordCount,
             sourceMode,
             format: mode,
@@ -4394,9 +4650,13 @@
 
                 const meta = document.createElement('span');
                 meta.className = 'file-chip-meta';
-                const willUploadDirectly = selPlat.value === 'chatgpt' && Boolean(f.dataUrl);
+                const platProfile = getWebAiPromptProfile(selPlat.value);
+                const fullLen = (f.fullText || f.text || '').length;
+                const willUploadDirectly = platProfile.supportsFileAttach && (
+                    f.kind !== 'text' || f.truncated || fullLen > platProfile.maxInlineTextChars
+                );
                 meta.textContent = willUploadDirectly
-                    ? `${formatFileSize(f.size)} · đính kèm trực tiếp`
+                    ? `${formatFileSize(f.size)} · đính kèm tệp`
                     : (f.kind === 'text'
                         ? `${formatFileSize(f.size)} · ${(f.text.length / 1000).toFixed(1)}k chữ${f.truncated ? ' (cắt)' : ''}`
                         : `${formatFileSize(f.size)} · tệp`);
@@ -4819,8 +5079,9 @@
         const ctxParts = [];
         const binaryAttachments = [];
         const attachedFileNames = [];
-        const CHATGPT_MAX_INLINE_TEXT_CHARS = 12000;
-        const CHATGPT_MAX_INLINE_PROMPT_CHARS = 15000;
+        const platProfile = getWebAiPromptProfile(platform);
+        const MAX_INLINE_TEXT_CHARS = platProfile.maxInlineTextChars;
+        const MAX_INLINE_PROMPT_CHARS = platProfile.maxInlinePromptChars;
 
         // Đọc snapshot bài viết đang soạn thảo ngay tại thời điểm bấm Write (nếu bật)
         let currentPostSnap = null;
@@ -4830,14 +5091,14 @@
                 : readCurrentBloggerPost(uiEls.selPostCtxFormat ? uiEls.selPostCtxFormat.value : 'html');
         }
 
-        if (platform === 'chatgpt') {
-            // Riêng ChatGPT (cơ chế Hybrid chống lỗi "The message you submitted was too long"):
-            // - Văn bản ngắn (tổng <= 12.000 ký tự): nhúng thẳng vào prompt.
-            // - File văn bản dài (> 12.000 ký tự), bài hiện tại dài hoặc ô Context quá dài: tự động chuyển sang gửi tệp đính kèm thật.
-            // - Riêng .odt / .ods dài > 12.000 ký tự: đóng gói phần text trích xuất thành .txt để ChatGPT nhận ổn định.
+        if (platProfile.supportsFileAttach) {
+            // Cơ chế Hybrid Auto-Attach .md cho mọi nền tảng hỗ trợ upload (Gemini, ChatGPT, Claude, DeepSeek, Grok, Qwen, Copilot):
+            // - Văn bản ngắn (tổng <= MAX_INLINE_TEXT_CHARS): nhúng thẳng vào prompt.
+            // - Context dài, bài viết hiện tại dài hoặc file văn bản dài: tự động chuyển sang tệp đính kèm thật để không bị Web AI cắt ngắn.
+            // - Riêng .odt / .ods dài: đóng gói phần text trích xuất đầy đủ thành .txt/.md để mọi Web AI đều đọc ổn định.
             let inlineCharsUsed = 0;
             if (rawContextText) {
-                if (rawContextText.length > CHATGPT_MAX_INLINE_TEXT_CHARS) {
+                if (rawContextText.length > MAX_INLINE_TEXT_CHARS) {
                     binaryAttachments.push({
                         name: 'context_notes.md',
                         mime: 'text/markdown',
@@ -4851,9 +5112,10 @@
             }
 
             if (currentPostSnap && currentPostSnap.hasContent) {
-                if (inlineCharsUsed + currentPostSnap.formattedBlock.length <= CHATGPT_MAX_INLINE_TEXT_CHARS) {
-                    ctxParts.push(currentPostSnap.formattedBlock);
-                    inlineCharsUsed += currentPostSnap.formattedBlock.length;
+                const postBlockFull = currentPostSnap.fullFormattedBlock || currentPostSnap.formattedBlock;
+                if (!currentPostSnap.truncated && (inlineCharsUsed + postBlockFull.length <= MAX_INLINE_TEXT_CHARS)) {
+                    ctxParts.push(postBlockFull);
+                    inlineCharsUsed += postBlockFull.length;
                 } else {
                     const postFileName = currentPostSnap.format === 'html'
                         ? 'current_blogger_post.html'
@@ -4862,27 +5124,28 @@
                     binaryAttachments.push({
                         name: postFileName,
                         mime: postMime,
-                        dataUrl: encodeUtf8ToDataUrl(currentPostSnap.formattedBlock, postMime)
+                        dataUrl: encodeUtf8ToDataUrl(postBlockFull, postMime)
                     });
                     attachedFileNames.push(postFileName);
                 }
             }
 
             for (const f of files) {
-                if (f.kind === 'text' && f.text) {
-                    if (!f.truncated && (inlineCharsUsed + f.text.length <= CHATGPT_MAX_INLINE_TEXT_CHARS)) {
-                        ctxParts.push(`--- NỘI DUNG FILE: ${f.name} ---\n${f.text}`);
-                        inlineCharsUsed += f.text.length;
+                if (f.kind === 'text' && (f.fullText || f.text)) {
+                    const textBody = f.fullText || f.text;
+                    if (!f.truncated && (inlineCharsUsed + textBody.length <= MAX_INLINE_TEXT_CHARS)) {
+                        ctxParts.push(`--- NỘI DUNG FILE: ${f.name} ---\n${textBody}`);
+                        inlineCharsUsed += textBody.length;
                     } else {
                         const ext = (String(f.name || '').split('.').pop() || '').toLowerCase();
                         if (ext === 'odt' || ext === 'ods' || !f.dataUrl) {
-                            const txtName = f.name + '.txt';
+                            const mdName = f.name + '.md';
                             binaryAttachments.push({
-                                name: txtName,
-                                mime: 'text/plain',
-                                dataUrl: encodeUtf8ToDataUrl(f.text, 'text/plain')
+                                name: mdName,
+                                mime: 'text/markdown',
+                                dataUrl: encodeUtf8ToDataUrl(textBody, 'text/markdown')
                             });
-                            attachedFileNames.push(txtName);
+                            attachedFileNames.push(mdName);
                         } else {
                             binaryAttachments.push({
                                 name: f.name,
@@ -4898,8 +5161,8 @@
                 }
             }
         } else {
-            // Các nền tảng khác (Claude, Gemini, DeepSeek, Grok, Qwen, Copilot):
-            // Nhúng thẳng toàn bộ văn bản context, bài đang mở và file văn bản đã trích xuất; chỉ upload file nhị phân (PDF/Ảnh).
+            // Các nền tảng không hỗ trợ đính kèm tệp vào ô chat (ví dụ Meta AI):
+            // Nhúng thẳng văn bản context; nếu có file nhị phân bắt buộc upload thì báo lỗi rõ ràng ở tab Web AI.
             if (rawContextText) ctxParts.push(rawContextText);
             if (currentPostSnap && currentPostSnap.hasContent) {
                 ctxParts.push(currentPostSnap.formattedBlock);
@@ -4928,8 +5191,8 @@
             uiEls.chkAutoTitle.checked
         );
 
-        // Chốt chặn cuối riêng cho ChatGPT: nếu tổng prompt vẫn vượt 15.000 ký tự thì gói phần prompt dài thành tệp đính kèm
-        if (platform === 'chatgpt' && fullPrompt.length > CHATGPT_MAX_INLINE_PROMPT_CHARS) {
+        // Chốt chặn cuối cho mọi nền tảng hỗ trợ upload: nếu tổng prompt vẫn vượt ngưỡng an toàn thì gói thành blogger_prompt_context.md
+        if (platProfile.supportsFileAttach && fullPrompt.length > MAX_INLINE_PROMPT_CHARS) {
             const ctxBundleName = 'blogger_prompt_context.md';
             binaryAttachments.push({
                 name: ctxBundleName,
