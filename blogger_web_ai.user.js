@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Blogger AI Writer - Universal Web AI Bridge
 // @namespace    https://efficientsmartflow.blogspot.com/
-// @version      1.0.16
+// @version      1.0.17
 // @description  Kết nối trực tiếp màn hình soạn bài Blogger với Web AI (ChatGPT, Claude, Gemini, DeepSeek, Grok, Qwen, Copilot, Meta AI) đang mở trên Google Chrome qua Tampermonkey.
 // @author       Pham Xuan Tien
 // @updateURL    https://raw.githubusercontent.com/phamxtien/esf-client/main/blogger_web_ai.user.js
@@ -38,7 +38,7 @@
 
     if (window.top !== window.self) return;
 
-    const SCRIPT_VERSION = '1.0.16';
+    const SCRIPT_VERSION = '1.0.17';
     const USERSCRIPT_REMOTE_URL = 'https://raw.githubusercontent.com/phamxtien/esf-client/main/blogger_web_ai.user.js';
     const HB_PREFIX = 'bwai_hb_';
     const TASK_KEY = 'bwai_task';
@@ -1623,31 +1623,67 @@
             return hits;
         }
 
+        function hasComposerControlsOutsideInput(container, inputEl) {
+            if (!container || container === inputEl || container === document.body || container === document.documentElement) return false;
+            const isOutside = (el) => !inputEl || (el !== inputEl && !inputEl.contains(el));
+            return Array.from(container.querySelectorAll('button, input[type="file"], [role="button"]')).some(isOutside);
+        }
+
         function getComposerScope(inputEl) {
             if (!inputEl) return document.body;
-            if (currentPlatform === 'gemini') {
-                const geminiScope = inputEl.closest(
-                    'input-container, input-area-v2, .input-area-container, [data-testid*="input-area"], [data-testid*="composer"], form'
-                );
-                if (geminiScope) return geminiScope;
-                const rich = inputEl.closest('rich-textarea');
-                if (rich && rich.parentElement && rich.parentElement !== document.body) {
-                    return rich.parentElement;
-                }
-                if (rich) return rich;
+            const parent = inputEl.parentElement;
+            if (!parent) return document.body;
+
+            // 1. Container chuẩn cấp composer (luôn bắt đầu từ parentElement để không tự khớp chính inputEl!)
+            const strictSelectors = (currentPlatform === 'gemini')
+                ? 'input-container, input-area-v2, .input-area-container, form'
+                : 'fieldset, form, input-container, input-area-v2, .input-area-container, #m365-chat-input-shared-container';
+            const strictScope = parent.closest(strictSelectors);
+            if (strictScope && hasComposerControlsOutsideInput(strictScope, inputEl)) {
+                return strictScope;
             }
-            return inputEl.closest(
-                'form, input-container, input-area-v2, .input-area-container, [data-testid*="composer"], [data-testid*="chat-input"], fieldset, [class*="composer"], [class*="chat-input"], [class*="input-area"], [class*="query-bar"], #m365-chat-input-shared-container, rich-textarea'
-            ) || document.body;
+
+            // 2. Container mềm (phải chứa nút công cụ ngoài inputEl, tránh wrapper hẹp chỉ bọc ô chữ trên Claude)
+            const softScope = parent.closest(
+                '[data-testid*="composer"], [data-testid*="chat-input-grid"], [data-testid*="input-area"], [class*="composer"], [class*="query-bar"]'
+            );
+            if (softScope && hasComposerControlsOutsideInput(softScope, inputEl)) {
+                return softScope;
+            }
+
+            // 3. Leo dần lên tổ tiên (tối đa 7 bậc, dừng trước main/body) để tìm đúng thẻ composer chứa cả toolbar & dải tệp đính kèm
+            let cur = parent;
+            let bestWithControls = null;
+            for (let depth = 0; depth < 7 && cur && cur !== document.body && cur !== document.documentElement; depth++) {
+                const tag = (cur.tagName || '').toUpperCase();
+                if (tag === 'MAIN' || cur.getAttribute('role') === 'main') break;
+                if (hasComposerControlsOutsideInput(cur, inputEl)) {
+                    bestWithControls = cur;
+                    const btnCount = Array.from(cur.querySelectorAll('button')).filter((b) => b !== inputEl && !inputEl.contains(b)).length;
+                    if (cur.querySelector('input[type="file"]') || btnCount >= 2) {
+                        return cur;
+                    }
+                }
+                cur = cur.parentElement;
+            }
+            return bestWithControls || strictScope || softScope || parent;
+        }
+
+        function isAttachmentNodePresent(el) {
+            if (!el || !el.isConnected) return false;
+            const st = window.getComputedStyle(el);
+            if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+            return true;
         }
 
         function getAttachmentSnapshot(scope, inputEl, fileNames) {
             if (!scope) return { removeBtns: 0, previewImgs: 0, progressEls: 0, fileNameHits: 0 };
             const isOutsideInput = (el) => !inputEl || (el !== inputEl && !inputEl.contains(el));
 
+            // Cho phép bắt cả nút Remove đang opacity:0 (chờ hover trên Claude/ChatGPT) nhưng vẫn loại display:none
             const removeBtns = Array.from(scope.querySelectorAll(
-                'button[aria-label*="Remove" i], button[aria-label*="Delete" i], button[aria-label*="Cancel" i], button[aria-label*="Close" i], button[aria-label*="Xóa" i], button[aria-label*="Gỡ" i], button[aria-label*="Hủy" i], button[aria-label*="Bỏ" i], [data-testid*="remove"], [data-testid*="attachment"], [data-testid*="file-tile"], [data-testid*="file-preview"], [data-testid*="file-chip"], [data-testid*="uploaded-file"], [data-test-id*="file-preview"], [data-test-id*="attachment"], uploader-file-preview, file-preview, [class*="file-preview"], [class*="attachment-card"], [class*="file-chip"], [class*="file-card"], mat-chip, mat-chip-row'
-            )).filter((el) => isOutsideInput(el) && isVisible(el)).length;
+                'button[aria-label*="Remove" i], button[aria-label*="Delete" i], button[aria-label*="Cancel" i], button[aria-label*="Close" i], button[aria-label*="Xóa" i], button[aria-label*="Gỡ" i], button[aria-label*="Hủy" i], button[aria-label*="Bỏ" i], [data-testid*="remove"], [data-testid*="attachment"], [data-testid*="file-thumbnail"], [data-testid*="file-tile"], [data-testid*="file-preview"], [data-testid*="file-chip"], [data-testid*="uploaded-file"], [data-testid*="pasted-content"], [data-test-id*="file-preview"], [data-test-id*="attachment"], uploader-file-preview, file-preview, [class*="file-preview"], [class*="attachment-card"], [class*="file-chip"], [class*="file-card"], mat-chip, mat-chip-row'
+            )).filter((el) => isOutsideInput(el) && isAttachmentNodePresent(el)).length;
 
             const previewImgs = Array.from(scope.querySelectorAll(
                 'img[src^="blob:"], img[src^="data:"], img[src*="oaiusercontent.com"], img[src*="googleusercontent.com"], img[alt*="Uploaded" i], img[alt*="attachment" i], [style*="blob:"], [style*="oaiusercontent.com"]'
@@ -1672,7 +1708,12 @@
                 if (!lower) continue;
                 const dotIdx = lower.lastIndexOf('.');
                 const stem = dotIdx > 2 ? lower.slice(0, dotIdx) : lower;
-                if (scopeText.includes(lower) || (stem.length >= 3 && scopeText.includes(stem))) {
+                const shortStem = stem.length > 14 ? stem.slice(0, 14) : stem;
+                if (
+                    scopeText.includes(lower) ||
+                    (stem.length >= 3 && scopeText.includes(stem)) ||
+                    (shortStem.length >= 6 && scopeText.includes(shortStem))
+                ) {
                     fileNameHits++;
                 }
             }
